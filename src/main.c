@@ -22,6 +22,7 @@ enum {
     VIEW_BSSIDS,
     VIEW_NETWORKS,
     VIEW_COMPARE,
+    VIEW_OVERVIEW,
     VIEW_COUNT
 };
 
@@ -72,7 +73,6 @@ typedef struct {
     GtkWidget *warning_label;
 
     GtkWidget *notebook;
-    GtkWidget *rail_buttons[VIEW_COUNT];
 
     GtkWidget *tree_obs;
     GtkWidget *tree_ssid;
@@ -588,6 +588,8 @@ static void rebuild_view(App *app) {
         break;
     case VIEW_NETWORKS:
         rebuild_networks(app);
+        break;
+    case VIEW_OVERVIEW:
         break;
     case VIEW_OBSERVATIONS:
     default:
@@ -1163,27 +1165,9 @@ static void run_compare(App *app) {
 
 static void populate_tag_combo(App *app);
 
-static void update_rail_buttons(App *app) {
-    DatasetStats stats = dataset_stats(app->ds);
-    const gchar *labels[VIEW_COUNT];
-    labels[VIEW_OBSERVATIONS] = g_strdup_printf("Observation stream   %u", app->filtered->len);
-    labels[VIEW_SSIDS] = g_strdup_printf("SSID groups   %u", stats.ssids);
-    labels[VIEW_BSSIDS] = g_strdup_printf("BSSID / OUI groups   %u", stats.bssids);
-    labels[VIEW_NETWORKS] = g_strdup_printf("Network catalog   %u", stats.bssids);
-    labels[VIEW_COMPARE] = g_strdup("Device / route compare");
-    for (gint i = 0; i < VIEW_COUNT; i++) {
-        gtk_button_set_label(GTK_BUTTON(app->rail_buttons[i]), labels[i]);
-        g_free((gchar *)labels[i]);
-        if (i == app->view) add_class(app->rail_buttons[i], "rail-active");
-        else gtk_style_context_remove_class(gtk_widget_get_style_context(app->rail_buttons[i]),
-                                            "rail-active");
-    }
-}
-
 static void app_set_view(App *app, gint view) {
     app->view = view;
     gtk_notebook_set_current_page(GTK_NOTEBOOK(app->notebook), view);
-    update_rail_buttons(app);
     rebuild_view(app);
     if (view != VIEW_OBSERVATIONS) {
         app->selected = NULL;
@@ -1202,7 +1186,6 @@ static void rebuild_all(App *app) {
     rebuild_channel_panel(app);
     rebuild_view(app);
     refresh_db_info(app);
-    update_rail_buttons(app);
     gchar *scope = g_strdup_printf("%u of %u observations in scope",
                                    app->filtered->len, app->ds->records->len);
     gtk_label_set_text(GTK_LABEL(app->scope_label), scope);
@@ -1619,8 +1602,7 @@ static void on_page_switch(GtkNotebook *notebook, GtkWidget *page, guint page_nu
     App *app = data;
     if ((gint)page_num != app->view) {
         app->view = (gint)page_num;
-        update_rail_buttons(app);
-        rebuild_view(app);
+            rebuild_view(app);
         if (app->view != VIEW_OBSERVATIONS) {
             app->selected = NULL;
             update_inspector(app);
@@ -1679,111 +1661,6 @@ static GtkTreeViewColumn *add_column(App *app, GtkTreeView *view, const gchar *t
     return column;
 }
 
-static void on_rail_view_clicked(GtkButton *button, gpointer data) {
-    App *app = data;
-    for (gint v = 0; v < VIEW_COUNT; v++) {
-        if (GTK_WIDGET(button) == app->rail_buttons[v]) {
-            app_set_view(app, v);
-            return;
-        }
-    }
-}
-
-static GtkWidget *build_rail(App *app) {
-    GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
-                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    GtkWidget *rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    add_class(rail, "rail");
-    gtk_container_set_border_width(GTK_CONTAINER(rail), 12);
-
-    gtk_box_pack_start(GTK_BOX(rail), kicker_new("WORKSPACE"), FALSE, FALSE, 0);
-
-    GtkWidget *import_button = gtk_button_new_with_label("Import reports");
-    add_class(import_button, "primary");
-    gtk_widget_set_margin_top(import_button, 6);
-    gtk_widget_set_margin_bottom(import_button, 4);
-    g_signal_connect(import_button, "clicked", G_CALLBACK(on_import_clicked), app);
-    gtk_box_pack_start(GTK_BOX(rail), import_button, FALSE, FALSE, 0);
-
-    GtkWidget *sample_button = gtk_button_new_with_label("Load sample dataset");
-    g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);
-    gtk_box_pack_start(GTK_BOX(rail), sample_button, FALSE, FALSE, 0);
-
-    GtkWidget *scan_button = gtk_button_new_with_label("Read notes from folder…");
-    gtk_widget_set_tooltip_text(scan_button,
-        "Reads the annotations of every JSON / CSV / ZIP / TAR export in a folder "
-        "(e.g. Logs/) and attaches them to matching observations");
-    g_signal_connect(scan_button, "clicked", G_CALLBACK(on_scan_folder_clicked), app);
-    gtk_box_pack_start(GTK_BOX(rail), scan_button, FALSE, FALSE, 0);
-
-    app->sources_label = label_new("No source loaded", "muted small", 0);
-    gtk_widget_set_margin_top(app->sources_label, 6);
-    gtk_box_pack_start(GTK_BOX(rail), app->sources_label, FALSE, FALSE, 0);
-
-    gtk_box_pack_start(GTK_BOX(rail), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL),
-                       FALSE, FALSE, 10);
-
-    GtkWidget *filter_head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    GtkWidget *filter_title = kicker_new("FILTERS");
-    gtk_box_pack_start(GTK_BOX(filter_head), filter_title, TRUE, TRUE, 0);
-    GtkWidget *reset = gtk_button_new_with_label("Reset");
-    add_class(reset, "link");
-    g_signal_connect(reset, "clicked", G_CALLBACK(on_reset_filters), app);
-    gtk_box_pack_end(GTK_BOX(filter_head), reset, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(rail), filter_head, FALSE, FALSE, 0);
-
-    app->search_entry = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app->search_entry), "SSID, BSSID, vendor, tag…");
-    g_signal_connect(app->search_entry, "search-changed", G_CALLBACK(on_filter_changed), app);
-    gtk_widget_set_margin_top(app->search_entry, 6);
-    gtk_box_pack_start(GTK_BOX(rail), app->search_entry, FALSE, FALSE, 0);
-
-    app->tag_combo = gtk_combo_box_text_new();
-    gtk_widget_set_size_request(app->tag_combo, 200, -1);
-    gtk_box_pack_start(GTK_BOX(rail), app->tag_combo, FALSE, FALSE, 0);
-
-    app->band_combo = gtk_combo_box_text_new();
-    gtk_widget_set_size_request(app->band_combo, 200, -1);
-    gtk_box_pack_start(GTK_BOX(rail), app->band_combo, FALSE, FALSE, 0);
-
-    app->channel_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app->channel_entry), "Channel (e.g. 36)");
-    g_signal_connect(app->channel_entry, "changed", G_CALLBACK(on_filter_changed), app);
-    gtk_box_pack_start(GTK_BOX(rail), app->channel_entry, FALSE, FALSE, 0);
-
-    app->annotation_combo = gtk_combo_box_text_new();
-    gtk_widget_set_size_request(app->annotation_combo, 200, -1);
-    gtk_box_pack_start(GTK_BOX(rail), app->annotation_combo, FALSE, FALSE, 0);
-
-    gtk_box_pack_start(GTK_BOX(rail), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL),
-                       FALSE, FALSE, 10);
-    gtk_box_pack_start(GTK_BOX(rail), kicker_new("ANALYSIS"), FALSE, FALSE, 0);
-
-    for (gint i = 0; i < VIEW_COUNT; i++) {
-        app->rail_buttons[i] = gtk_button_new_with_label("");
-        add_class(app->rail_buttons[i], "rail-btn");
-        gtk_widget_set_margin_top(app->rail_buttons[i], 2);
-        g_signal_connect(app->rail_buttons[i], "clicked",
-                         G_CALLBACK(on_rail_view_clicked), app);
-        gtk_box_pack_start(GTK_BOX(rail), app->rail_buttons[i], FALSE, FALSE, 0);
-    }
-
-    app->breaker_toggle = gtk_check_button_new_with_label("Annotation breakers in stream");
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->breaker_toggle), TRUE);
-    gtk_widget_set_margin_top(app->breaker_toggle, 8);
-    g_signal_connect(app->breaker_toggle, "toggled", G_CALLBACK(on_breaker_toggled), app);
-    gtk_box_pack_start(GTK_BOX(rail), app->breaker_toggle, FALSE, FALSE, 0);
-
-    GtkWidget *footer = label_new("Offline OUI map · 14 prefixes", "muted small", 0);
-    gtk_widget_set_margin_top(footer, 10);
-    gtk_box_pack_end(GTK_BOX(rail), footer, FALSE, FALSE, 0);
-
-    gtk_container_add(GTK_CONTAINER(scrolled), rail);
-    gtk_widget_set_size_request(scrolled, 265, -1);
-    return scrolled;
-}
-
 static GtkWidget *build_stat_card(App *app, guint index, const gchar *title) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     add_class(box, "stat-card");
@@ -1838,6 +1715,50 @@ static GtkWidget *build_panel(App *app, const gchar *kicker, const gchar *headin
     gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(outer), 90);
     gtk_container_add(GTK_CONTAINER(outer), box);
     return outer;
+}
+
+static GtkWidget *build_overview_page(App *app) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+
+    GtkWidget *stats = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(stats), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(stats), 8);
+    const gchar *titles[] = {
+        "Observations", "Unique SSIDs", "Channels seen", "Annotated", "OUI coverage"
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(titles); i++) {
+        GtkWidget *frame = gtk_frame_new(NULL);
+        gtk_container_add(GTK_CONTAINER(frame), build_stat_card(app, i, titles[i]));
+        gtk_widget_set_hexpand(frame, TRUE);
+        gtk_grid_attach(GTK_GRID(stats), frame, i, 0, 1, 1);
+    }
+    gtk_box_pack_start(GTK_BOX(box), stats, FALSE, FALSE, 0);
+
+    GtkWidget *panels = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(panels), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(panels), 8);
+
+    GtkWidget *tiles[] = {
+        build_panel(app, "Security tags", "Most common / rarest",
+                    &app->tag_grid, &app->tag_footer),
+        build_panel(app, "Security combinations", "Profiles on the air",
+                    &app->combo_grid, &app->combo_footer),
+        build_panel(app, "Spectrum", "Band distribution",
+                    &app->band_grid, &app->band_footer),
+        build_panel(app, "Channels", "Most common / rarest",
+                    &app->chan_grid, &app->chan_footer)
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(tiles); i++) {
+        GtkWidget *frame = gtk_frame_new(NULL);
+        gtk_container_add(GTK_CONTAINER(frame), tiles[i]);
+        gtk_widget_set_hexpand(frame, TRUE);
+        gtk_widget_set_vexpand(frame, TRUE);
+        gtk_grid_attach(GTK_GRID(panels), frame, i % 2, i / 2, 1, 1);
+    }
+    gtk_widget_set_vexpand(panels, TRUE);
+    gtk_box_pack_start(GTK_BOX(box), panels, TRUE, TRUE, 0);
+    return box;
 }
 
 static GtkWidget *build_observation_page(App *app) {
@@ -2070,116 +1991,6 @@ static GtkWidget *build_inspector(App *app) {
     return scrolled;
 }
 
-static void setup_settings(void) {
-    /* classic scrollbars: overlay scrollbars hide until hover, which makes wide
-     * tables look clipped in screenshots and remote sessions */
-    GtkSettings *settings = gtk_settings_get_default();
-    g_object_set(settings, "gtk-overlay-scrolling", FALSE, NULL);
-}
-
-static void setup_css(void) {
-    GtkCssProvider *provider = gtk_css_provider_new();
-    const gchar *css =
-        /* opaque toplevel background: the window must never be see-through
-         * (with a compositor a transparent window lets the desktop bleed in) */
-        "window { background: #0d141d; color: #d8e0ea; }\n"
-        "label { color: #d8e0ea; }\n"
-        "headerbar { background: #111822; border-bottom: 1px solid #22303d; color: #eef5f9; }\n"
-        "headerbar .title, headerbar .subtitle { color: #eef5f9; }\n"
-        "headerbar .subtitle { opacity: 0.65; font-size: 11px; }\n"
-        "headerbar button.titlebutton { background: transparent; background-image: none; "
-        "border-color: transparent; color: #c4d0da; padding: 4px 6px; }\n"
-        "headerbar button.titlebutton:hover { background: #16222e; "
-        "background-image: none; color: #eef5f9; }\n"
-        ".rail { background: #0e151e; border-right: 1px solid #1d2a36; }\n"
-        ".inspector { background: #0e151e; border-left: 1px solid #1d2a36; }\n"
-        ".db-bar { background: #0f1720; border: 1px solid #1e2c3a; border-radius: 4px; "
-        "padding: 6px 8px; }\n"
-        ".statusbar { background: #0b1017; border-top: 1px solid #1d2a36; }\n"
-        ".kicker { color: #6f8296; font-size: 10px; font-weight: 700; letter-spacing: 1px; }\n"
-        ".panel { background: #111a24; border: 1px solid #1e2c3a; border-radius: 4px; }\n"
-        ".panel-heading { color: #eef5f9; font-size: 15px; font-weight: 700; }\n"
-        "scrolledwindow.tile, scrolledwindow.tile viewport { background: #111a24; "
-        "border: 1px solid #1e2c3a; border-radius: 4px; }\n"
-        "scrolledwindow.tile .panel { border: none; }\n"
-        "paned > separator { background-color: #1e2c3a; background-image: none; "
-        "min-width: 6px; min-height: 6px; }\n"
-        "paned > separator:hover { background-color: #2f5a63; }\n"
-        ".stat-card { background: #111a24; border: 1px solid #1e2c3a; border-radius: 4px; padding: 9px 11px; }\n"
-        ".stat-label { color: #6f8296; font-size: 10px; letter-spacing: 1px; }\n"
-        ".stat-value { color: #55d6c2; font-size: 21px; font-weight: 700; }\n"
-        ".stat-sub { color: #8fa3b8; font-size: 11px; }\n"
-        "button { background: #16222e; background-image: none; color: #e6eef6; "
-        "border: 1px solid #263746; border-radius: 3px; padding: 6px 10px; }\n"
-        "button:hover { background: #1d2d3b; background-image: none; }\n"
-        "button:active, button:checked { background: #1d4a4e; background-image: none; }\n"
-        "button:disabled { opacity: 0.55; }\n"
-        ".primary { background: #1d6f68; background-image: none; border-color: #2f9e93; color: #eafffb; }\n"
-        ".primary:hover { background: #24877e; background-image: none; }\n"
-        ".link { background: transparent; background-image: none; border-color: transparent; "
-        "color: #55d6c2; padding: 0 4px; }\n"
-        ".rail-btn { background: transparent; background-image: none; "
-        "border: 1px solid transparent; color: #e6eef6; "
-        "padding: 7px 9px; border-radius: 3px; }\n"
-        ".rail-btn:hover { background: #16222e; background-image: none; }\n"
-        ".rail-active { background: #16333a; background-image: none; "
-        "border-color: #55d6c2; color: #ffffff; font-weight: 700; }\n"
-        "entry, textview text { background: #0d141d; color: #d8e0ea; "
-        "caret-color: #55d6c2; border: 1px solid #263746; border-radius: 3px; padding: 4px 6px; }\n"
-        "combobox button, combobox entry { background: #0d141d; background-image: none; "
-        "color: #d8e0ea; border: 1px solid #263746; border-radius: 3px; }\n"
-        "checkbutton { color: #c4d0da; }\n"
-        "treeview { background: #0f1720; color: #c4d0da; }\n"
-        "treeview header button { background: #131d27; background-image: none; color: #8fa3b8; "
-        "border-right: 1px solid #1e2c3a; }\n"
-        "treeview:selected { background: #1d4a4e; }\n"
-        "notebook header.top { background: #0d141d; }\n"
-        "notebook tab { background: #0d141d; color: #8fa3b8; padding: 4px 12px; "
-        "border: 1px solid #1e2c3a; }\n"
-        "notebook tab:checked { background: #111a24; color: #55d6c2; font-weight: 700; "
-        "border-bottom: 2px solid #55d6c2; }\n"
-        "progressbar trough { background: #0b1017; border-radius: 3px; }\n"
-        "progressbar progress { background: #55d6c2; border-radius: 3px; min-height: 6px; }\n"
-        "progressbar text { color: #dfe8f0; }\n"
-        ".band-5 progress { background: #9b8cff; }\n"
-        ".band-6 progress { background: #7bd88f; }\n"
-        ".band-unknown progress { background: #6f8296; }\n"
-        "scrollbar { background: #0b1017; background-image: none; border: none; "
-        "box-shadow: none; }\n"
-        "scrollbar trough { background: #131d27; background-image: none; "
-        "border: none; box-shadow: none; "
-        "min-height: 12px; min-width: 12px; }\n"
-        "scrollbar slider { background: #4d6a80; background-image: none; border: none; "
-        "box-shadow: none; border-radius: 5px; "
-        "min-width: 22px; min-height: 22px; margin: 2px; }\n"
-        "scrollbar slider:hover { background: #55d6c2; }\n"
-        "scrollbar, scrollbar * { -GtkScrollbar-has-backward-stepper: false; "
-        "-GtkScrollbar-has-forward-stepper: false; }\n"
-        "separator { background: #1d2a36; min-height: 1px; }\n"
-        "tooltip { background: #131d27; color: #d8e0ea; border-radius: 3px; }\n"
-        ".tag-chip { color: #9b8cff; font-weight: 700; }\n"
-        ".tag-chip-rare { color: #6f8296; font-weight: 700; }\n"
-        ".combo-chip { color: #55d6c2; font-weight: 700; font-size: 12px; }\n"
-        ".combo-chip-rare { color: #6f8296; font-weight: 700; font-size: 12px; }\n"
-        ".rank { color: #6f8296; font-size: 11px; }\n"
-        ".mono { font-family: monospace; }\n"
-        ".muted { color: #8fa3b8; }\n"
-        ".small { font-size: 11px; }\n"
-        ".note-text { color: #e6eef6; }\n"
-        ".note-meta { color: #6f8296; font-size: 10px; }\n"
-        ".inspector-title { color: #eef5f9; font-size: 16px; font-weight: 700; }\n"
-        ".inspector-details { color: #c4d0da; font-size: 12px; }\n"
-        "list, listbox { background: transparent; }\n"
-        "list row, listbox row { padding: 2px; }\n"
-        "list row:selected, listbox row:selected { background: #1d4a4e; }\n"
-        ".warning { color: #e8b74a; }\n";
-    gtk_css_provider_load_from_data(provider, css, -1, NULL);
-    GdkScreen *screen = gdk_screen_get_default();
-    gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(provider),
-                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(provider);
-}
-
 static void populate_tag_combo(App *app) {
     /* remember the active tag so a rebuild does not reset the filter */
     gchar *keep = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->tag_combo));
@@ -2252,18 +2063,6 @@ static void on_import_accel(GtkAccelGroup *group, GObject *acceleratable,
 /* GtkPaned keeps a position only when it is set after the widget knows its
  * size: every paned gets its own one-shot "size-allocate" that sets the split
  * as a percentage of the paned's own extent. */
-static void on_paned_first_allocate(GtkWidget *w, GdkRectangle *a, gpointer data) {
-    if (g_object_get_data(G_OBJECT(w), "init")) return;
-    gboolean vertical = gtk_orientable_get_orientation(GTK_ORIENTABLE(w)) == GTK_ORIENTATION_VERTICAL;
-    gint extent = vertical ? a->height : a->width;
-    if (extent < (vertical ? 300 : 120)) return;
-    g_object_set_data(G_OBJECT(w), "init", GINT_TO_POINTER(1));
-    gint percent = GPOINTER_TO_INT(data);
-    gint pos = extent * percent / 100;
-    if (vertical) pos = CLAMP(pos, 280, 340);   /* tiles + stat cards, rest for the tables */
-    gtk_paned_set_position(GTK_PANED(w), pos);
-}
-
 static void build_ui(App *app) {
     app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app->window), APP_TITLE);
@@ -2285,78 +2084,90 @@ static void build_ui(App *app) {
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app->window), root);
 
-    /* Single set of window controls: this header bar REPLACES the
-     * WM title bar (gtk_window_set_titlebar), so close/minimize are drawn
-     * exactly once. Never pack a header bar as a plain child — that produced
-     * a duplicate set of window buttons under SSD environments. */
+    /* Use the desktop's normal GTK theme; the header bar is the only custom chrome. */
     GtkWidget *header = gtk_header_bar_new();
     gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), TRUE);
     gtk_header_bar_set_title(GTK_HEADER_BAR(header), APP_TITLE);
     gtk_header_bar_set_subtitle(GTK_HEADER_BAR(header), APP_SUBTITLE);
+
     GtkWidget *import_button = gtk_button_new_with_label("Import");
     g_signal_connect(import_button, "clicked", G_CALLBACK(on_import_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), import_button);
+
     GtkWidget *sample_button = gtk_button_new_with_label("Sample");
     g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), sample_button);
-    GtkWidget *export_db = gtk_button_new_with_label("Export DB");
-    g_signal_connect(export_db, "clicked", G_CALLBACK(on_export_db_clicked), app);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_db);
+
+    GtkWidget *scan_button = gtk_button_new_with_label("Read notes…");
+    gtk_widget_set_tooltip_text(scan_button,
+        "Read annotations from a folder of Sensor Logger exports");
+    g_signal_connect(scan_button, "clicked", G_CALLBACK(on_scan_folder_clicked), app);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), scan_button);
+
     GtkWidget *export_csv = gtk_button_new_with_label("Export CSV");
     g_object_set_data(G_OBJECT(export_csv), "csv", GINT_TO_POINTER(1));
     g_signal_connect(export_csv, "clicked", G_CALLBACK(on_export_clicked), app);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_csv);
+
     GtkWidget *export_json = gtk_button_new_with_label("Export JSON");
     g_signal_connect(export_json, "clicked", G_CALLBACK(on_export_clicked), app);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_json);
+
     gtk_widget_show_all(header);
     gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
 
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_box_pack_start(GTK_BOX(root), body, TRUE, TRUE, 0);
+    /* Keep filters in one compact, ordinary GTK toolbar instead of a side rail. */
+    GtkWidget *filters = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(filters), 8);
 
-    GtkWidget *rail = build_rail(app);
-    gtk_box_pack_start(GTK_BOX(body), rail, FALSE, FALSE, 0);
+    GtkWidget *filter_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    app->search_entry = gtk_search_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->search_entry),
+                                   "Search SSID, BSSID, vendor or tag");
+    gtk_entry_set_width_chars(GTK_ENTRY(app->search_entry), 24);
+    gtk_widget_set_hexpand(app->search_entry, TRUE);
+    gtk_box_pack_start(GTK_BOX(filter_row), app->search_entry, TRUE, TRUE, 0);
 
-    GtkWidget *center = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_container_set_border_width(GTK_CONTAINER(center), 10);
-    gtk_box_pack_start(GTK_BOX(body), center, TRUE, TRUE, 0);
+    app->tag_combo = gtk_combo_box_text_new();
+    gtk_widget_set_size_request(app->tag_combo, 140, -1);
+    gtk_widget_set_tooltip_text(app->tag_combo, "Filter by security tag");
+    gtk_box_pack_start(GTK_BOX(filter_row), app->tag_combo, FALSE, FALSE, 0);
 
-    GtkWidget *stats = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_box_pack_start(GTK_BOX(stats), build_stat_card(app, 0, "OBSERVATIONS"), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(stats), build_stat_card(app, 1, "UNIQUE SSIDs"), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(stats), build_stat_card(app, 2, "CHANNELS SEEN"), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(stats), build_stat_card(app, 3, "ANNOTATED"), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(stats), build_stat_card(app, 4, "OUI COVERAGE"), TRUE, TRUE, 0);
-    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_box_pack_start(GTK_BOX(top), stats, FALSE, FALSE, 0);
+    app->band_combo = gtk_combo_box_text_new();
+    gtk_widget_set_size_request(app->band_combo, 120, -1);
+    gtk_widget_set_tooltip_text(app->band_combo, "Filter by frequency band");
+    gtk_box_pack_start(GTK_BOX(filter_row), app->band_combo, FALSE, FALSE, 0);
 
-    /* the four tiles sit in nested GtkPaned: drag the handles to resize */
-    GtkWidget *tile_tag = build_panel(app, "SECURITY TAGS · SINGLE", "Most common / rarest",
-                                      &app->tag_grid, &app->tag_footer);
-    GtkWidget *tile_combo = build_panel(app, "SECURITY COMBOS · PER NETWORK", "Profiles on the air",
-                                        &app->combo_grid, &app->combo_footer);
-    GtkWidget *tile_band = build_panel(app, "SPECTRUM", "Band distribution",
-                                       &app->band_grid, &app->band_footer);
-    GtkWidget *tile_chan = build_panel(app, "CHANNELS · PER BAND AND OVERALL", "Most common / rarest",
-                                       &app->chan_grid, &app->chan_footer);
-    GtkWidget *p3 = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    GtkWidget *p2 = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    GtkWidget *p1 = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_pack1(GTK_PANED(p3), tile_band, TRUE, TRUE);
-    gtk_paned_pack2(GTK_PANED(p3), tile_chan, TRUE, TRUE);
-    gtk_paned_pack1(GTK_PANED(p2), tile_combo, TRUE, TRUE);
-    gtk_paned_pack2(GTK_PANED(p2), p3, TRUE, TRUE);
-    gtk_paned_pack1(GTK_PANED(p1), tile_tag, TRUE, TRUE);
-    gtk_paned_pack2(GTK_PANED(p1), p2, TRUE, TRUE);
-    gtk_paned_set_wide_handle(GTK_PANED(p1), TRUE);
-    gtk_paned_set_wide_handle(GTK_PANED(p2), TRUE);
-    gtk_paned_set_wide_handle(GTK_PANED(p3), TRUE);
-    /* tags 27 % · combos 30 % · bands 16 % · channels 27 % */
-    g_signal_connect(p1, "size-allocate", G_CALLBACK(on_paned_first_allocate), GINT_TO_POINTER(27));
-    g_signal_connect(p2, "size-allocate", G_CALLBACK(on_paned_first_allocate), GINT_TO_POINTER(41));
-    g_signal_connect(p3, "size-allocate", G_CALLBACK(on_paned_first_allocate), GINT_TO_POINTER(37));
-    gtk_box_pack_start(GTK_BOX(top), p1, TRUE, TRUE, 0);
+    app->channel_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->channel_entry), "Channel");
+    gtk_entry_set_width_chars(GTK_ENTRY(app->channel_entry), 8);
+    gtk_widget_set_tooltip_text(app->channel_entry, "Filter by channel number");
+    gtk_box_pack_start(GTK_BOX(filter_row), app->channel_entry, FALSE, FALSE, 0);
+
+    app->annotation_combo = gtk_combo_box_text_new();
+    gtk_widget_set_size_request(app->annotation_combo, 150, -1);
+    gtk_widget_set_tooltip_text(app->annotation_combo, "Filter by annotation state");
+    gtk_box_pack_start(GTK_BOX(filter_row), app->annotation_combo, FALSE, FALSE, 0);
+
+    GtkWidget *reset = gtk_button_new_with_label("Reset");
+    gtk_widget_set_tooltip_text(reset, "Clear all filters");
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_reset_filters), app);
+    gtk_box_pack_start(GTK_BOX(filter_row), reset, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(filters), filter_row, FALSE, FALSE, 0);
+
+    GtkWidget *filter_options = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    app->breaker_toggle = gtk_check_button_new_with_label("Annotation breakers in stream");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->breaker_toggle), TRUE);
+    g_signal_connect(app->breaker_toggle, "toggled",
+                     G_CALLBACK(on_breaker_toggled), app);
+    gtk_box_pack_start(GTK_BOX(filter_options), app->breaker_toggle, FALSE, FALSE, 0);
+
+    app->sources_label = gtk_label_new("No source loaded");
+    gtk_label_set_xalign(GTK_LABEL(app->sources_label), 0);
+    gtk_widget_set_hexpand(app->sources_label, TRUE);
+    gtk_box_pack_end(GTK_BOX(filter_options), app->sources_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(filters), filter_options, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), filters, FALSE, FALSE, 0);
 
     app->notebook = gtk_notebook_new();
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_observation_page(app),
@@ -2369,25 +2180,26 @@ static void build_ui(App *app) {
                              gtk_label_new("Network DB"));
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_compare_page(app),
                              gtk_label_new("Compare"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_overview_page(app),
+                             gtk_label_new("Overview"));
     g_signal_connect(app->notebook, "switch-page", G_CALLBACK(on_page_switch), app);
-    /* vertical handle: tiles above, tables below */
-    GtkWidget *vpaned = gtk_paned_new(GTK_ORIENTATION_VERTICAL);
-    gtk_paned_set_wide_handle(GTK_PANED(vpaned), TRUE);
-    g_signal_connect(vpaned, "size-allocate", G_CALLBACK(on_paned_first_allocate), GINT_TO_POINTER(36));
-    gtk_paned_pack1(GTK_PANED(vpaned), top, FALSE, TRUE);
-    gtk_paned_pack2(GTK_PANED(vpaned), app->notebook, TRUE, FALSE);
-    gtk_box_pack_start(GTK_BOX(center), vpaned, TRUE, TRUE, 0);
 
     GtkWidget *inspector = build_inspector(app);
-    gtk_box_pack_start(GTK_BOX(body), inspector, FALSE, FALSE, 0);
+    GtkWidget *workspace = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_paned_pack1(GTK_PANED(workspace), app->notebook, TRUE, FALSE);
+    gtk_paned_pack2(GTK_PANED(workspace), inspector, FALSE, FALSE);
+    gtk_paned_set_position(GTK_PANED(workspace), 1100);
+    gtk_box_pack_start(GTK_BOX(root), workspace, TRUE, TRUE, 0);
 
     GtkWidget *status = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    add_class(status, "statusbar");
-    gtk_container_set_border_width(GTK_CONTAINER(status), 4);
-    app->status_label = label_new("Ready.", "muted small", 0);
+    gtk_container_set_border_width(GTK_CONTAINER(status), 6);
+    app->status_label = gtk_label_new("Ready.");
+    gtk_label_set_xalign(GTK_LABEL(app->status_label), 0);
     gtk_widget_set_hexpand(app->status_label, TRUE);
-    app->scope_label = label_new("", "mono small", 0);
-    app->warning_label = label_new("", "warning small", 0);
+    app->scope_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(app->scope_label), 1);
+    app->warning_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(app->warning_label), 1);
     gtk_box_pack_start(GTK_BOX(status), app->status_label, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(status), app->scope_label, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(status), app->warning_label, FALSE, FALSE, 0);
@@ -2407,8 +2219,11 @@ static void build_ui(App *app) {
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->annotation_combo), "Unannotated only");
     gtk_combo_box_set_active(GTK_COMBO_BOX(app->annotation_combo), 0);
 
+    g_signal_connect(app->search_entry, "search-changed",
+                     G_CALLBACK(on_filter_changed), app);
     g_signal_connect(app->tag_combo, "changed", G_CALLBACK(on_filter_changed), app);
     g_signal_connect(app->band_combo, "changed", G_CALLBACK(on_filter_changed), app);
+    g_signal_connect(app->channel_entry, "changed", G_CALLBACK(on_filter_changed), app);
     g_signal_connect(app->annotation_combo, "changed", G_CALLBACK(on_filter_changed), app);
 }
 
@@ -2469,8 +2284,6 @@ int main(int argc, char **argv) {
     }
 
     gtk_init(&argc, &argv);
-    setup_settings();
-    setup_css();
 
     App *app = g_new0(App, 1);
     app->ds = dataset_new();
