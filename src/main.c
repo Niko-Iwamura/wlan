@@ -1905,6 +1905,44 @@ static void on_reset_filters(GtkButton *button, gpointer data) {
     on_filter_changed(NULL, app);
 }
 
+
+static gint compare_group_signal(GtkTreeModel *model,
+                                 GtkTreeIter *a, GtkTreeIter *b,
+                                 gpointer user_data) {
+    (void)user_data;
+    gchar *signal_a = NULL, *signal_b = NULL;
+    gtk_tree_model_get(model, a, AGG_STRONGEST, &signal_a, -1);
+    gtk_tree_model_get(model, b, AGG_STRONGEST, &signal_b, -1);
+
+    gchar *end_a = NULL, *end_b = NULL;
+    gdouble value_a = signal_a ? g_ascii_strtod(signal_a, &end_a) : 0.0;
+    gdouble value_b = signal_b ? g_ascii_strtod(signal_b, &end_b) : 0.0;
+    gboolean valid_a = end_a && end_a != signal_a;
+    gboolean valid_b = end_b && end_b != signal_b;
+
+    gint result;
+    if (valid_a != valid_b)
+        result = valid_a ? -1 : 1; /* missing signal sorts after measured values */
+    else if (!valid_a)
+        result = 0;
+    else
+        result = (value_a > value_b) - (value_a < value_b);
+
+    g_free(signal_a);
+    g_free(signal_b);
+    return result;
+}
+
+static GtkTreeViewColumn *add_group_sort_column(App *app, GtkTreeView *view,
+                                                const gchar *title, gint model_column,
+                                                gint min_width) {
+    GtkTreeViewColumn *column = add_column(app, view, title, model_column,
+                                           min_width, FALSE, 0);
+    gtk_tree_view_column_set_sort_column_id(column, model_column);
+    gtk_tree_view_column_set_clickable(column, TRUE);
+    return column;
+}
+
 static void on_sort_column(GtkTreeViewColumn *column, gpointer data) {
     App *app = data;
     gint key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(column), "sort-key"));
@@ -2467,11 +2505,19 @@ static GtkWidget *build_group_page(App *app, gboolean by_bssid) {
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(view), TRUE);
     gtk_tree_selection_set_mode(gtk_tree_view_get_selection(GTK_TREE_VIEW(view)),
                                 GTK_SELECTION_MULTIPLE);
-    add_column(app, GTK_TREE_VIEW(view), by_bssid ? "BSSID" : "SSID", AGG_KEY, 190, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(view), "OCCURRENCES", AGG_COUNT, 100, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(view), "STRONGEST", AGG_STRONGEST, 110, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(view), "CHANNEL COVERAGE", AGG_CHANNELS, 190, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(view), by_bssid ? "OUI REGISTRANT" : "SIGNATURE", AGG_EXTRA, 180, FALSE, 0);
+
+    /* Sort is provided by the GtkListStore itself, so rebuilding/filtering the
+     * table preserves the user's selected sort column and direction. */
+    gtk_tree_sortable_set_sort_func(GTK_TREE_SORTABLE(store), AGG_STRONGEST,
+                                    compare_group_signal, NULL, NULL);
+
+    add_group_sort_column(app, GTK_TREE_VIEW(view),
+                          by_bssid ? "BSSID" : "SSID", AGG_KEY, 190);
+    add_group_sort_column(app, GTK_TREE_VIEW(view), "OCCURRENCES", AGG_COUNT, 100);
+    add_group_sort_column(app, GTK_TREE_VIEW(view), "STRONGEST", AGG_STRONGEST, 110);
+    add_group_sort_column(app, GTK_TREE_VIEW(view), "CHANNEL COVERAGE", AGG_CHANNELS, 190);
+    add_group_sort_column(app, GTK_TREE_VIEW(view),
+                          by_bssid ? "OUI REGISTRANT" : "SIGNATURE", AGG_EXTRA, 180);
     g_signal_connect(view, "row-activated", G_CALLBACK(on_group_activated), app);
     if (by_bssid) app->tree_bssid = view;
     else app->tree_ssid = view;
