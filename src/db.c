@@ -2,13 +2,14 @@
  * Wi-Fi Report Atlas — persistent SQLite network database (implementation).
  */
 #include "db.h"
+#include <glib/gstdio.h>
 
 #include <stdarg.h>
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define DB_SCHEMA_VERSION "1"
+#define DB_SCHEMA_VERSION "3"
 
 static const char *SCHEMA_SQL =
     "CREATE TABLE IF NOT EXISTS meta (\n"
@@ -16,7 +17,7 @@ static const char *SCHEMA_SQL =
     "  value TEXT NOT NULL\n"
     ");\n"
     "CREATE TABLE IF NOT EXISTS networks (\n"
-    "  bssid TEXT PRIMARY KEY,\n"
+    "  bssid TEXT NOT NULL,\n"
     "  ssid TEXT NOT NULL DEFAULT '',\n"
     "  oui TEXT NOT NULL DEFAULT '',\n"
     "  vendor TEXT NOT NULL DEFAULT '',\n"
@@ -28,11 +29,25 @@ static const char *SCHEMA_SQL =
     "  signal_min REAL, signal_max REAL, signal_sum REAL NOT NULL DEFAULT 0,\n"
     "  signal_samples INTEGER NOT NULL DEFAULT 0, signal_avg REAL,\n"
     "  first_seen INTEGER, last_seen INTEGER,\n"
-    "  first_seen_text TEXT NOT NULL DEFAULT '',\n"
-    "  last_seen_text TEXT NOT NULL DEFAULT ''\n"
+    "  first_lat REAL, first_lon REAL, last_lat REAL, last_lon REAL,\n"
+    "  PRIMARY KEY (bssid, ssid)\n"
+    ");\n"
+    "CREATE TABLE IF NOT EXISTS observations (\n"
+    "  bssid TEXT NOT NULL,\n"
+    "  ssid TEXT NOT NULL DEFAULT '',\n"
+    "  time_ms INTEGER NOT NULL,\n"
+    "  frequency INTEGER NOT NULL DEFAULT 0,\n"
+    "  level REAL NOT NULL DEFAULT -999,\n"
+    "  channel INTEGER NOT NULL DEFAULT 0,\n"
+    "  tags TEXT NOT NULL DEFAULT '',\n"
+    "  latitude REAL, longitude REAL,\n"
+    "  source TEXT NOT NULL DEFAULT '',\n"
+    "  PRIMARY KEY (bssid, ssid, time_ms, frequency, level)\n"
     ");\n"
     "CREATE INDEX IF NOT EXISTS idx_networks_first_seen ON networks(first_seen);\n"
-    "CREATE INDEX IF NOT EXISTS idx_networks_obs_count ON networks(obs_count DESC);\n";
+    "CREATE INDEX IF NOT EXISTS idx_networks_obs_count ON networks(obs_count DESC);\n"
+    "CREATE INDEX IF NOT EXISTS idx_obs_net ON observations(bssid, ssid);\n";
+
 
 static void db_set_error(gchar **error, const gchar *fmt, ...) {
     if (!error) return;
@@ -128,20 +143,46 @@ static gchar *db_union_numeric(const gchar *stored, GArray *extra) {
 
 static sqlite3 *db_open(const gchar *path, gchar **error) {
     sqlite3 *db = NULL;
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-                        NULL) != SQLITE_OK) {
-        db_set_error(error, "cannot open %s: %s", path,
-                     db ? sqlite3_errmsg(db) : "unknown error");
+    if (sqlite3_open(path, &db) != SQLITE_OK) {
+        db_set_error(error, "open: %s", db ? sqlite3_errmsg(db) : "unknown error");
         if (db) sqlite3_close(db);
         return NULL;
     }
-    sqlite3_busy_timeout(db, 4000);
-    char *errmsg = NULL;
+    gchar *errmsg = NULL;
     if (sqlite3_exec(db, SCHEMA_SQL, NULL, NULL, &errmsg) != SQLITE_OK) {
         db_set_error(error, "schema: %s", errmsg ? errmsg : "unknown error");
         sqlite3_free(errmsg);
         sqlite3_close(db);
         return NULL;
+    }
+    /* v1 files have a single-column key and polluted additive counts:
+     * keep them as a backup and start a clean v2 database. */
+    sqlite3_stmt *st = NULL;
+    gchar *ver = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='schema_version'", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW)
+            ver = g_strdup((const gchar *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    gboolean stale = ver && g_strcmp0(ver, DB_SCHEMA_VERSION) != 0;
+    g_free(ver);
+    if (stale) {
+        sqlite3_close(db);
+        gchar *bak = g_strdup_printf("%s.v1.bak", path);
+        g_rename(path, bak);
+        g_free(bak);
+        if (sqlite3_open(path, &db) != SQLITE_OK) {
+            db_set_error(error, "reopen: %s", db ? sqlite3_errmsg(db) : "unknown error");
+            if (db) sqlite3_close(db);
+            return NULL;
+        }
+        errmsg = NULL;
+        if (sqlite3_exec(db, SCHEMA_SQL, NULL, NULL, &errmsg) != SQLITE_OK) {
+            db_set_error(error, "schema: %s", errmsg ? errmsg : "unknown error");
+            sqlite3_free(errmsg);
+            sqlite3_close(db);
+            return NULL;
+        }
     }
     return db;
 }
@@ -161,178 +202,235 @@ static void db_put_meta(sqlite3 *db, const gchar *key, const gchar *value) {
 /* upsert                                                              */
 /* ------------------------------------------------------------------ */
 
-static void db_read_row(sqlite3 *db, NetworkEntry *e, DbNetwork *out) {
-    memset(out, 0, sizeof *out);
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db,
-            "SELECT ssid, oui, vendor, security_tags, channels, frequencies, sources,"
-            " obs_count, signal_min, signal_max, signal_sum, signal_samples,"
-            " first_seen, last_seen FROM networks WHERE bssid = ?",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return;
-    sqlite3_bind_text(stmt, 1, e->bssid, -1, SQLITE_STATIC);
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        out->ssid = g_strdup((const gchar *)sqlite3_column_text(stmt, 0) ?: "");
-        out->oui = g_strdup((const gchar *)sqlite3_column_text(stmt, 1) ?: "");
-        out->vendor = g_strdup((const gchar *)sqlite3_column_text(stmt, 2) ?: "");
-        out->security_tags = g_strdup((const gchar *)sqlite3_column_text(stmt, 3) ?: "");
-        out->channels = g_strdup((const gchar *)sqlite3_column_text(stmt, 4) ?: "");
-        out->frequencies = g_strdup((const gchar *)sqlite3_column_text(stmt, 5) ?: "");
-        out->sources = g_strdup((const gchar *)sqlite3_column_text(stmt, 6) ?: "");
-        out->obs_count = (guint)sqlite3_column_int64(stmt, 7);
-        if (sqlite3_column_type(stmt, 8) != SQLITE_NULL) {
-            out->has_signal = TRUE;
-            out->signal_min = sqlite3_column_double(stmt, 8);
-            out->signal_max = sqlite3_column_double(stmt, 9);
-        }
-        out->signal_sum = sqlite3_column_double(stmt, 10);
-        out->signal_samples = (guint)sqlite3_column_int64(stmt, 11);
-        if (sqlite3_column_type(stmt, 12) != SQLITE_NULL) {
-            out->has_seen = TRUE;
-            out->first_seen = sqlite3_column_int64(stmt, 12);
-            out->last_seen = sqlite3_column_int64(stmt, 13);
-        }
-    }
-    sqlite3_finalize(stmt);
-    (void)e;
-}
 
-static void db_write_row(sqlite3 *db, const gchar *bssid, const gchar *ssid,
-                         const gchar *oui, const gchar *vendor,
-                         const gchar *tags, const gchar *channels,
-                         const gchar *frequencies, const gchar *sources,
-                         guint obs_count, gboolean has_signal, gdouble smin,
-                         gdouble smax, gdouble ssum, guint ssamples,
-                         gboolean has_seen, gint64 first_seen, gint64 last_seen) {
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db,
-            "INSERT OR REPLACE INTO networks (bssid, ssid, oui, vendor, security_tags,"
-            " channels, frequencies, sources, obs_count, signal_min, signal_max,"
-            " signal_sum, signal_samples, signal_avg, first_seen, last_seen,"
-            " first_seen_text, last_seen_text)"
-            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,"
-            " ?15, ?16, ?17, ?18)",
-            -1, &stmt, NULL) != SQLITE_OK)
-        return;
 
-    gdouble savg = ssamples ? ssum / (gdouble)ssamples : 0.0;
-    gchar *first_text = has_seen && first_seen > 0 ? format_timestamp(first_seen, "") : g_strdup("");
-    gchar *last_text = has_seen && last_seen > 0 ? format_timestamp(last_seen, "") : g_strdup("");
 
-    sqlite3_bind_text(stmt, 1, bssid, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, 2, ssid, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, oui, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, vendor, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 5, tags, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 6, channels, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 7, frequencies, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 8, sources, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 9, (sqlite3_int64)obs_count);
-    if (has_signal) {
-        sqlite3_bind_double(stmt, 10, smin);
-        sqlite3_bind_double(stmt, 11, smax);
-    } else {
-        sqlite3_bind_null(stmt, 10);
-        sqlite3_bind_null(stmt, 11);
-    }
-    sqlite3_bind_double(stmt, 12, ssum);
-    sqlite3_bind_int64(stmt, 13, (sqlite3_int64)ssamples);
-    if (has_signal && ssamples)
-        sqlite3_bind_double(stmt, 14, savg);
-    else
-        sqlite3_bind_null(stmt, 14);
-    if (has_seen) {
-        sqlite3_bind_int64(stmt, 15, first_seen);
-        sqlite3_bind_int64(stmt, 16, last_seen);
-    } else {
-        sqlite3_bind_null(stmt, 15);
-        sqlite3_bind_null(stmt, 16);
-    }
-    sqlite3_bind_text(stmt, 17, *first_text ? first_text : "—", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 18, *last_text ? last_text : "—", -1, SQLITE_TRANSIENT);
-
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    g_free(first_text);
-    g_free(last_text);
-}
 
 static void db_upsert_entry(sqlite3 *db, NetworkEntry *e) {
-    DbNetwork old;
-    db_read_row(db, e, &old);
-
-    gboolean has_signal = old.has_signal || e->has_level;
-    gdouble smin = 0, smax = 0;
-    if (old.has_signal && e->has_level) {
-        smin = MIN(old.signal_min, e->min_level);
-        smax = MAX(old.signal_max, e->max_level);
-    } else if (old.has_signal) {
-        smin = old.signal_min;
-        smax = old.signal_max;
-    } else if (e->has_level) {
-        smin = e->min_level;
-        smax = e->max_level;
+    gchar *stored_tags = NULL, *stored_chans = NULL, *stored_freqs = NULL, *stored_srcs = NULL;
+    sqlite3_stmt *sel = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT security_tags, channels, frequencies, sources FROM networks WHERE bssid=? AND ssid=?", -1, &sel, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(sel, 1, e->bssid, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(sel, 2, e->ssid, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(sel) == SQLITE_ROW) {
+            stored_tags = g_strdup((const gchar *)sqlite3_column_text(sel, 0) ?: "");
+            stored_chans = g_strdup((const gchar *)sqlite3_column_text(sel, 1) ?: "");
+            stored_freqs = g_strdup((const gchar *)sqlite3_column_text(sel, 2) ?: "");
+            stored_srcs = g_strdup((const gchar *)sqlite3_column_text(sel, 3) ?: "");
+        }
+        sqlite3_finalize(sel);
     }
+    gchar *tags = db_merge_list(stored_tags ? stored_tags : "", " + ", e->tags, cmp_strp);
+    gchar *srcs = db_merge_list(stored_srcs ? stored_srcs : "", " | ", e->sources, cmp_strp);
+    gchar *chans = db_union_numeric(stored_chans ? stored_chans : "", e->channels);
+    gchar *freqs = db_union_numeric(stored_freqs ? stored_freqs : "", e->frequencies);
+    g_free(stored_tags); g_free(stored_chans); g_free(stored_freqs); g_free(stored_srcs);
 
-    gboolean has_seen = old.has_seen || e->first_seen > 0;
-    gint64 first_seen = 0, last_seen = 0;
-    if (old.has_seen && e->first_seen > 0) {
-        first_seen = MIN(old.first_seen, e->first_seen);
-        last_seen = MAX(old.last_seen, e->last_seen);
-    } else if (old.has_seen) {
-        first_seen = old.first_seen;
-        last_seen = old.last_seen;
-    } else {
-        first_seen = e->first_seen;
-        last_seen = e->last_seen;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT INTO networks (bssid, ssid, oui, vendor, security_tags, channels, frequencies, sources,"
+            " obs_count, signal_min, signal_max, signal_sum, signal_samples, signal_avg, first_seen, last_seen,"
+            " first_lat, first_lon, last_lat, last_lon)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(bssid, ssid) DO UPDATE SET"
+            "  obs_count = obs_count + excluded.obs_count,"
+            "  signal_sum = signal_sum + excluded.signal_sum,"
+            "  signal_samples = signal_samples + excluded.signal_samples,"
+            "  signal_min = MIN(COALESCE(signal_min, excluded.signal_min), COALESCE(excluded.signal_min, signal_min)),"
+            "  signal_max = MAX(COALESCE(signal_max, excluded.signal_max), COALESCE(excluded.signal_max, signal_max)),"
+            "  signal_avg = (signal_sum + excluded.signal_sum) / NULLIF(signal_samples + excluded.signal_samples, 0),"
+            "  first_seen = MIN(COALESCE(first_seen, excluded.first_seen), COALESCE(excluded.first_seen, first_seen)),"
+            "  last_seen = MAX(COALESCE(last_seen, excluded.last_seen), COALESCE(excluded.last_seen, last_seen)),"
+            "  first_lat = CASE WHEN excluded.first_seen < COALESCE(first_seen, excluded.first_seen) THEN excluded.first_lat ELSE first_lat END,"
+            "  first_lon = CASE WHEN excluded.first_seen < COALESCE(first_seen, excluded.first_seen) THEN excluded.first_lon ELSE first_lon END,"
+            "  last_lat = CASE WHEN excluded.last_seen > COALESCE(last_seen, excluded.last_seen) THEN excluded.last_lat ELSE last_lat END,"
+            "  last_lon = CASE WHEN excluded.last_seen > COALESCE(last_seen, excluded.last_seen) THEN excluded.last_lon ELSE last_lon END,"
+            "  security_tags = excluded.security_tags, channels = excluded.channels,"
+            "  frequencies = excluded.frequencies, sources = excluded.sources,"
+            "  vendor = CASE WHEN vendor = '' OR vendor = 'Unknown OUI' THEN excluded.vendor ELSE vendor END,"
+            "  oui = CASE WHEN oui = '' THEN excluded.oui ELSE oui END",
+            -1, &st, NULL) != SQLITE_OK) {
+        g_free(tags); g_free(srcs); g_free(chans); g_free(freqs);
+        return;
     }
+    sqlite3_bind_text(st, 1, e->bssid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, e->ssid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, e->oui, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, e->vendor, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, tags, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 6, chans, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 7, freqs, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 8, srcs, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 9, e->obs_count);
+    if (e->has_level) { sqlite3_bind_double(st, 10, e->min_level); sqlite3_bind_double(st, 11, e->max_level); }
+    else { sqlite3_bind_null(st, 10); sqlite3_bind_null(st, 11); }
+    sqlite3_bind_double(st, 12, e->sum_level);
+    sqlite3_bind_int64(st, 13, e->level_samples);
+    sqlite3_bind_double(st, 14, e->level_samples ? e->sum_level / e->level_samples : 0);
+    sqlite3_bind_int64(st, 15, e->first_seen);
+    sqlite3_bind_int64(st, 16, e->last_seen);
+    if (e->has_first_loc) { sqlite3_bind_double(st, 17, e->first_lat); sqlite3_bind_double(st, 18, e->first_lon); }
+    else { sqlite3_bind_null(st, 17); sqlite3_bind_null(st, 18); }
+    if (e->has_last_loc) { sqlite3_bind_double(st, 19, e->last_lat); sqlite3_bind_double(st, 20, e->last_lon); }
+    else { sqlite3_bind_null(st, 19); sqlite3_bind_null(st, 20); }
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    g_free(tags); g_free(srcs); g_free(chans); g_free(freqs);
+}
 
-    const gchar *existing_ssid = (old.ssid && *old.ssid) ? old.ssid : NULL;
-    const gchar *entry_ssid = (e->ssid && g_strcmp0(e->ssid, "<hidden SSID>") != 0) ? e->ssid : NULL;
-    gchar *ssid = g_strdup(entry_ssid ? entry_ssid
-                          : existing_ssid ? existing_ssid
-                          : (e->ssid ? e->ssid : ""));
+typedef struct {
+    gchar *bssid, *ssid, *oui, *vendor;
+    GHashTable *tags, *sources, *chans, *freqs;
+    guint obs;
+    gboolean has_level;
+    gdouble sum, mn, mx; guint samples;
+    gint64 first, last;
+    gboolean has_first_loc, has_last_loc;
+    gdouble flat, flon, llat, llon;
+} TempNet;
 
-    gchar *tags = db_merge_list(old.security_tags, " + ", e->tags, cmp_strp);
-    gchar *channels = db_union_numeric(old.channels, e->channels);
-    gchar *frequencies = db_union_numeric(old.frequencies, e->frequencies);
-    gchar *sources = db_merge_list(old.sources, " | ", e->sources, cmp_strp);
+static void temp_net_free(gpointer p) {
+    TempNet *t = p;
+    g_free(t->bssid); g_free(t->ssid); g_free(t->oui); g_free(t->vendor);
+    g_hash_table_destroy(t->tags); g_hash_table_destroy(t->sources);
+    g_hash_table_destroy(t->chans); g_hash_table_destroy(t->freqs);
+    g_free(t);
+}
 
-    db_write_row(db, e->bssid, ssid, e->oui, e->vendor, tags, channels, frequencies,
-                 sources, old.obs_count + e->obs_count,
-                 has_signal, smin, smax,
-                 old.signal_sum + e->sum_level,
-                 old.signal_samples + e->level_samples,
-                 has_seen, first_seen, last_seen);
+static gchar *db_canon(const gchar *s) {
+    gchar *d = g_strdup(s ? s : "");
+    g_strstrip(d);
+    return d;
+}
 
-    g_free(ssid);
-    g_free(tags);
-    g_free(channels);
-    g_free(frequencies);
-    g_free(sources);
-    g_free(old.ssid);
-    g_free(old.oui);
-    g_free(old.vendor);
-    g_free(old.security_tags);
-    g_free(old.channels);
-    g_free(old.frequencies);
-    g_free(old.sources);
+static gint cmp_gint_ptr(gconstpointer a, gconstpointer b) {
+    return GPOINTER_TO_INT(a) - GPOINTER_TO_INT(b);
+}
+
+static TempNet *temp_net_get(GHashTable *map, WifiRecord *r) {
+    gchar *cs = db_canon(r->ssid);
+    gchar *key = g_strdup_printf("%s\x1f%s", r->bssid, cs);
+    g_free(cs);
+    TempNet *t = g_hash_table_lookup(map, key);
+    if (!t) {
+        t = g_new0(TempNet, 1);
+        t->bssid = g_strdup(r->bssid);
+        t->ssid = db_canon(r->ssid);
+        t->oui = resolve_oui(r->bssid);
+        t->vendor = resolve_vendor(r->bssid);
+        t->tags = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        t->sources = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        t->chans = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, NULL);
+        t->freqs = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, NULL);
+        t->first = t->last = r->timestamp_ms;
+        t->has_first_loc = t->has_last_loc = r->has_location;
+        t->flat = t->llat = r->latitude;
+        t->flon = t->llon = r->longitude;
+        g_hash_table_insert(map, key, t);
+    } else g_free(key);
+    return t;
+}
+
+static void temp_net_add(TempNet *t, WifiRecord *r) {
+    t->obs++;
+    if (r->has_level) {
+        if (!t->has_level) { t->mn = t->mx = r->level; t->has_level = TRUE; }
+        else { t->mn = MIN(t->mn, r->level); t->mx = MAX(t->mx, r->level); }
+        t->sum += r->level; t->samples++;
+    }
+    if (r->timestamp_ms) {
+        if (!t->first || r->timestamp_ms <= t->first) {
+            t->first = r->timestamp_ms;
+            t->has_first_loc = r->has_location; t->flat = r->latitude; t->flon = r->longitude;
+        }
+        if (!t->last || r->timestamp_ms >= t->last) {
+            t->last = r->timestamp_ms;
+            t->has_last_loc = r->has_location; t->llat = r->latitude; t->llon = r->longitude;
+        }
+    }
+    for (guint i = 0; i < r->tags->len; i++)
+        g_hash_table_add(t->tags, g_strdup(g_ptr_array_index(r->tags, i)));
+    if (r->source_file && *r->source_file)
+        g_hash_table_add(t->sources, g_strdup(r->source_file));
+    if (r->has_channel) g_hash_table_add(t->chans, GINT_TO_POINTER((gint)r->channel));
+    if (r->has_frequency) g_hash_table_add(t->freqs, GINT_TO_POINTER((gint)r->frequency));
+}
+
+static NetworkEntry *temp_net_entry(TempNet *t) {
+    NetworkEntry *e = g_new0(NetworkEntry, 1);
+    e->bssid = g_strdup(t->bssid); e->ssid = g_strdup(t->ssid);
+    e->oui = g_strdup(t->oui); e->vendor = g_strdup(t->vendor);
+    e->obs_count = t->obs;
+    e->has_level = t->has_level; e->min_level = t->mn; e->max_level = t->mx;
+    e->sum_level = t->sum; e->level_samples = t->samples;
+    e->first_seen = t->first; e->last_seen = t->last;
+    e->has_first_loc = t->has_first_loc; e->first_lat = t->flat; e->first_lon = t->flon;
+    e->has_last_loc = t->has_last_loc; e->last_lat = t->llat; e->last_lon = t->llon;
+    e->tags = g_ptr_array_new_with_free_func(g_free);
+    GList *ks = g_list_sort(g_hash_table_get_keys(t->tags), (GCompareFunc)g_strcmp0);
+    for (GList *l = ks; l; l = l->next) g_ptr_array_add(e->tags, g_strdup(l->data));
+    g_list_free(ks);
+    e->sources = g_ptr_array_new_with_free_func(g_free);
+    ks = g_list_sort(g_hash_table_get_keys(t->sources), (GCompareFunc)g_strcmp0);
+    for (GList *l = ks; l; l = l->next) g_ptr_array_add(e->sources, g_strdup(l->data));
+    g_list_free(ks);
+    e->channels = g_array_new(FALSE, FALSE, sizeof(gint));
+    ks = g_list_sort(g_hash_table_get_keys(t->chans), cmp_gint_ptr);
+    for (GList *l = ks; l; l = l->next) { gint v = GPOINTER_TO_INT(l->data); g_array_append_val(e->channels, v); }
+    g_list_free(ks);
+    e->frequencies = g_array_new(FALSE, FALSE, sizeof(gint));
+    ks = g_list_sort(g_hash_table_get_keys(t->freqs), cmp_gint_ptr);
+    for (GList *l = ks; l; l = l->next) { gint v = GPOINTER_TO_INT(l->data); g_array_append_val(e->frequencies, v); }
+    g_list_free(ks);
+    return e;
 }
 
 gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
     gchar *err = NULL;
     sqlite3 *db = db_open(path, &err);
-    if (!db) {
-        if (error) *error = err; else g_free(err);
-        return FALSE;
-    }
+    if (!db) { if (error) *error = err; else g_free(err); return FALSE; }
 
     sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
-    guint n = g_hash_table_size(ds->networks);
-    NetworkEntry **entries = dataset_networks_sorted(ds, &n);
-    for (guint i = 0; i < n; i++)
-        db_upsert_entry(db, entries[i]);
-    network_entries_free(entries);
+    sqlite3_stmt *led = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT OR IGNORE INTO observations (bssid, ssid, time_ms, frequency, level, channel, tags, latitude, longitude, source)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)", -1, &led, NULL) != SQLITE_OK) {
+        db_set_error(error, "ledger: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(led);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        return FALSE;
+    }
+    GHashTable *fresh = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, temp_net_free);
+    for (guint i = 0; i < ds->records->len; i++) {
+        WifiRecord *r = g_ptr_array_index(ds->records, i);
+        if (!*r->bssid) continue;
+        gchar *combo = security_combo_text(r->tags);
+        sqlite3_reset(led);
+        sqlite3_bind_text(led, 1, r->bssid, -1, SQLITE_TRANSIENT);
+        { gchar *cs = db_canon(r->ssid); sqlite3_bind_text(led, 2, cs, -1, SQLITE_TRANSIENT); g_free(cs); }
+        sqlite3_bind_int64(led, 3, r->timestamp_ms);
+        sqlite3_bind_int(led, 4, r->has_frequency ? (int)r->frequency : 0);
+        sqlite3_bind_double(led, 5, r->has_level ? r->level : -999.0);
+        sqlite3_bind_int(led, 6, r->has_channel ? (int)r->channel : 0);
+        sqlite3_bind_text(led, 7, combo, -1, SQLITE_TRANSIENT);
+        if (r->has_location) { sqlite3_bind_double(led, 8, r->latitude); sqlite3_bind_double(led, 9, r->longitude); }
+        else { sqlite3_bind_null(led, 8); sqlite3_bind_null(led, 9); }
+        sqlite3_bind_text(led, 10, r->source_file ? r->source_file : "", -1, SQLITE_TRANSIENT);
+        gboolean is_new = sqlite3_step(led) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        g_free(combo);
+        if (is_new) temp_net_add(temp_net_get(fresh, r), r);
+    }
+    sqlite3_finalize(led);
+
+    GHashTableIter it; gpointer v;
+    g_hash_table_iter_init(&it, fresh);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        NetworkEntry *e = temp_net_entry((TempNet *)v);
+        db_upsert_entry(db, e);
+        network_entry_free(e);
+    }
+    g_hash_table_destroy(fresh);
 
     GDateTime *now = g_date_time_new_now_local();
     gchar *stamp = g_date_time_format(now, "%Y-%m-%d %H:%M:%S");
@@ -343,7 +441,6 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
     db_put_meta(db, "updated_at", stamp);
     sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
     g_free(stamp);
-
     sqlite3_close(db);
     return TRUE;
 }
@@ -374,7 +471,7 @@ GPtrArray *wifi_db_load_networks(const gchar *path, guint *count, gchar **error)
     if (sqlite3_prepare_v2(db,
             "SELECT bssid, ssid, oui, vendor, security_tags, channels, frequencies,"
             " sources, obs_count, signal_min, signal_max, signal_avg, first_seen, last_seen,"
-            " first_seen_text, last_seen_text FROM networks ORDER BY obs_count DESC, ssid",
+            " first_lat, first_lon, last_lat, last_lon FROM networks ORDER BY obs_count DESC, ssid",
             -1, &stmt, NULL) == SQLITE_OK) {
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             DbNetwork *n = g_new0(DbNetwork, 1);
@@ -391,22 +488,34 @@ GPtrArray *wifi_db_load_networks(const gchar *path, guint *count, gchar **error)
                 n->has_signal = TRUE;
                 n->signal_min = sqlite3_column_double(stmt, 9);
                 n->signal_max = sqlite3_column_double(stmt, 10);
-            }
-            if (sqlite3_column_type(stmt, 11) != SQLITE_NULL)
                 n->signal_avg = sqlite3_column_double(stmt, 11);
+            }
             if (sqlite3_column_type(stmt, 12) != SQLITE_NULL) {
                 n->has_seen = TRUE;
                 n->first_seen = sqlite3_column_int64(stmt, 12);
                 n->last_seen = sqlite3_column_int64(stmt, 13);
+                n->first_seen_text = format_timestamp(n->first_seen, "");
+                n->last_seen_text = format_timestamp(n->last_seen, "");
+            } else {
+                n->first_seen_text = g_strdup("");
+                n->last_seen_text = g_strdup("");
             }
-            n->first_seen_text = g_strdup((const gchar *)sqlite3_column_text(stmt, 14) ?: "—");
-            n->last_seen_text = g_strdup((const gchar *)sqlite3_column_text(stmt, 15) ?: "—");
+            if (sqlite3_column_type(stmt, 14) != SQLITE_NULL) {
+                n->has_first_loc = TRUE;
+                n->first_lat = sqlite3_column_double(stmt, 14);
+                n->first_lon = sqlite3_column_double(stmt, 15);
+            }
+            if (sqlite3_column_type(stmt, 16) != SQLITE_NULL) {
+                n->has_last_loc = TRUE;
+                n->last_lat = sqlite3_column_double(stmt, 16);
+                n->last_lon = sqlite3_column_double(stmt, 17);
+            }
             g_ptr_array_add(out, n);
         }
         sqlite3_finalize(stmt);
     }
-    sqlite3_close(db);
     if (count) *count = out->len;
+    sqlite3_close(db);
     return out;
 }
 

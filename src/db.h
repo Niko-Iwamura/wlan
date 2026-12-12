@@ -33,6 +33,10 @@ typedef struct {
     gint64 last_seen;        /* epoch ms */
     gchar *first_seen_text;
     gchar *last_seen_text;
+    gboolean has_first_loc;
+    gdouble first_lat, first_lon;
+    gboolean has_last_loc;
+    gdouble last_lat, last_lon;
 } DbNetwork;
 
 void db_network_free(gpointer p);

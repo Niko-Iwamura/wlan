@@ -2,6 +2,7 @@
  * Wi-Fi Report Atlas — data model implementation.
  */
 #include "model.h"
+#include "oui_table.h"
 
 #include <archive.h>
 #include <archive_entry.h>
@@ -140,23 +141,6 @@ GPtrArray *extract_security_tags(const gchar *capabilities) {
     return tags;
 }
 
-static const struct { const gchar *prefix; const gchar *vendor; } OUI_MAP[] = {
-    { "001A11", "Google" },
-    { "18FE34", "Google / Nest" },
-    { "3C5A37", "Google" },
-    { "44DF65", "Xiaomi Communications" },
-    { "54C250", "Huawei Technologies" },
-    { "749D79", "ASUSTek Computer" },
-    { "98DAC4", "Xiaomi Communications" },
-    { "A42B8C", "Samsung Electronics" },
-    { "B827EB", "Raspberry Pi" },
-    { "C832E5", "TP-Link Technologies" },
-    { "CC32E5", "TP-Link Technologies" },
-    { "D032C3", "Huawei Technologies" },
-    { "F0B4D2", "Xiaomi Communications" },
-    { "183A2D", "Ubiquiti Networks" },
-    { NULL, NULL }
-};
 
 static gchar *normalize_mac(const gchar *value) {
     GString *out = g_string_new("");
@@ -164,6 +148,10 @@ static gchar *normalize_mac(const gchar *value) {
         if (g_ascii_isxdigit(*p)) g_string_append_c(out, g_ascii_toupper(*p));
     }
     return g_string_free(out, FALSE);
+}
+
+static gint oui_cmp(gconstpointer a, gconstpointer b) {
+    return strncmp(((const OuiEntry *)a)->prefix, ((const OuiEntry *)b)->prefix, 6);
 }
 
 gchar *resolve_oui(const gchar *bssid) {
@@ -177,11 +165,16 @@ gchar *resolve_oui(const gchar *bssid) {
 gchar *resolve_vendor(const gchar *bssid) {
     gchar *mac = normalize_mac(bssid);
     if (strlen(mac) >= 6) {
-        for (guint i = 0; OUI_MAP[i].prefix; i++) {
-            if (strncmp(mac, OUI_MAP[i].prefix, 6) == 0) {
-                g_free(mac);
-                return g_strdup(OUI_MAP[i].vendor);
-            }
+        if (g_ascii_xdigit_value(mac[1]) & 0x2) {
+            g_free(mac);
+            return g_strdup("Randomized MAC (locally administered)");
+        }
+        OuiEntry key = { mac, NULL };
+        const OuiEntry *hit = bsearch(&key, OUI_MAP, G_N_ELEMENTS(OUI_MAP) - 1,
+                                      sizeof(OuiEntry), oui_cmp);
+        if (hit) {
+            g_free(mac);
+            return g_strdup(hit->vendor);
         }
     }
     g_free(mac);
@@ -361,6 +354,7 @@ void dataset_free(Dataset *ds) {
     g_ptr_array_free(ds->sources, TRUE);
     g_ptr_array_free(ds->warnings, TRUE);
     g_clear_pointer(&ds->record_keys, g_hash_table_destroy);
+    if (ds->locations) g_ptr_array_unref(ds->locations);
     g_free(ds);
 }
 
@@ -428,6 +422,77 @@ static gboolean row_is_metadata(JsonObject *o) {
     if (meta) return TRUE;
     return obj_has(o, "device name") || obj_has(o, "recordingEpochTime") ||
            obj_has(o, "recording epoch time");
+}
+
+static gboolean row_is_location(JsonObject *o) {
+    gchar *sensor = obj_string(o, "sensor");
+    if (!*sensor) { g_free(sensor); sensor = obj_string(o, "type"); }
+    gchar *low = lower_sdup(sensor);
+    gboolean loc = g_strcmp0(low, "location") == 0 || g_strcmp0(low, "gps") == 0;
+    g_free(low);
+    g_free(sensor);
+    if (loc) return TRUE;
+    gboolean has_lat = obj_has(o, "latitude") || obj_has(o, "Latitude") || obj_has(o, "lat");
+    gboolean has_lon = obj_has(o, "longitude") || obj_has(o, "Longitude") ||
+                       obj_has(o, "lon") || obj_has(o, "lng");
+    return has_lat && has_lon;
+}
+
+void location_fix_free(gpointer p) {
+    LocationFix *f = p;
+    if (!f) return;
+    g_free(f->time_raw);
+    g_free(f->source_file);
+    g_free(f);
+}
+
+static gchar *obj_string_first(JsonObject *o, const gchar *a, const gchar *b, const gchar *c) {
+    gchar *v = obj_string(o, a);
+    if (!*v && b) { g_free(v); v = obj_string(o, b); }
+    if (!*v && c) { g_free(v); v = obj_string(o, c); }
+    return v;
+}
+
+static LocationFix *location_from_object(JsonObject *o, const gchar *source, guint row_index) {
+    (void)row_index;
+    gchar *lat_s = obj_string_first(o, "latitude", "Latitude", "lat");
+    gchar *lon_s = obj_string_first(o, "longitude", "Longitude", "lon");
+    if (!*lon_s) { g_free(lon_s); lon_s = obj_string(o, "lng"); }
+    gchar *time_s = obj_string(o, "time");
+    gdouble lat = g_ascii_strtod(lat_s, NULL);
+    gdouble lon = g_ascii_strtod(lon_s, NULL);
+    gint64 ts = parse_timestamp_ms(time_s);
+    LocationFix *f = NULL;
+    if (ts && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 &&
+        (lat != 0.0 || lon != 0.0)) {
+        f = g_new0(LocationFix, 1);
+        f->timestamp_ms = ts;
+        f->time_raw = g_strdup(time_s);
+        f->latitude = lat;
+        f->longitude = lon;
+        f->source_file = g_strdup(source ? source : "");
+        gchar *alt = obj_string(o, "altitude");
+        if (*alt) { f->has_altitude = TRUE; f->altitude = g_ascii_strtod(alt, NULL); }
+        g_free(alt);
+        gchar *acc = obj_string_first(o, "horizontalAccuracy", "accuracy", NULL);
+        if (*acc) f->h_accuracy = g_ascii_strtod(acc, NULL);
+        g_free(acc);
+        gchar *spd = obj_string(o, "speed");
+        if (*spd) f->speed = g_ascii_strtod(spd, NULL);
+        g_free(spd);
+        gchar *brg = obj_string(o, "bearing");
+        if (*brg) f->bearing = g_ascii_strtod(brg, NULL);
+        g_free(brg);
+    }
+    g_free(lat_s); g_free(lon_s); g_free(time_s);
+    return f;
+}
+
+static void dataset_stage_location(Dataset *ds, LocationFix *f) {
+    if (!f) return;
+    if (!ds->locations)
+        ds->locations = g_ptr_array_new_with_free_func(location_fix_free);
+    g_ptr_array_add(ds->locations, f);
 }
 
 static gchar *annotation_text_of(JsonObject *o) {
@@ -605,7 +670,27 @@ static gboolean dataset_add_annotation_unique(Dataset *ds, Annotation *a) {
     return TRUE;
 }
 
+static gint cmp_gint64(gconstpointer a, gconstpointer b) {
+    gint64 x = *(const gint64 *)a, y = *(const gint64 *)b;
+    return (x > y) - (x < y);
+}
+
 static void attach_range_annotations(Dataset *ds, guint first_annotation) {
+    /* burst timestamps = distinct scan instants, sorted + deduped */
+    GArray *bursts = g_array_new(FALSE, FALSE, sizeof(gint64));
+    for (guint j = 0; j < ds->records->len; j++) {
+        WifiRecord *r = g_ptr_array_index(ds->records, j);
+        if (r->timestamp_ms) g_array_append_val(bursts, r->timestamp_ms);
+    }
+    g_array_sort(bursts, cmp_gint64);
+    guint w = 0;
+    for (guint j = 0; j < bursts->len; j++) {
+        gint64 t = g_array_index(bursts, gint64, j);
+        if (w == 0 || g_array_index(bursts, gint64, w - 1) != t)
+            g_array_index(bursts, gint64, w++) = t;
+    }
+    g_array_set_size(bursts, w);
+
     for (guint i = first_annotation; i < ds->annotations->len; i++) {
         Annotation *a = g_ptr_array_index(ds->annotations, i);
         if (!a->timestamp_ms) continue;
@@ -620,13 +705,101 @@ static void attach_range_annotations(Dataset *ds, guint first_annotation) {
             }
             continue;
         }
+        /* nearest scan burst within 2 min; attach the note to that whole burst */
+        guint lo = 0, hi = bursts->len;
+        while (lo < hi) {
+            guint mid = (lo + hi) / 2;
+            if (g_array_index(bursts, gint64, mid) < a->timestamp_ms) lo = mid + 1; else hi = mid;
+        }
+        gint64 best = 0, bd = G_MAXINT64;
+        for (guint k = (lo ? lo - 1 : 0); k < bursts->len && k <= lo; k++) {
+            gint64 t = g_array_index(bursts, gint64, k);
+            gint64 d = llabs(t - a->timestamp_ms);
+            if (d < bd) { bd = d; best = t; }
+        }
+        if (!best || bd > 120000) continue;
         for (guint j = 0; j < ds->records->len; j++) {
             WifiRecord *r = g_ptr_array_index(ds->records, j);
-            if (!r->timestamp_ms) continue;
-            gint64 delta = llabs(r->timestamp_ms - a->timestamp_ms);
-            if (delta <= 120000) dataset_attach_annotation(ds, a, r);
+            if (r->timestamp_ms == best) dataset_attach_annotation(ds, a, r);
         }
     }
+    g_array_unref(bursts);
+}
+
+static gint location_fix_cmp(gconstpointer a, gconstpointer b) {
+    const LocationFix *x = *(LocationFix *const *)a;
+    const LocationFix *y = *(LocationFix *const *)b;
+    if (x->timestamp_ms < y->timestamp_ms) return -1;
+    if (x->timestamp_ms > y->timestamp_ms) return 1;
+    return 0;
+}
+
+static LocationFix *nearest_location(Dataset *ds, gint64 t, gint64 window_ms) {
+    if (!ds->locations || !ds->locations->len || !t) return NULL;
+    guint lo = 0, hi = ds->locations->len;
+    while (lo < hi) {
+        guint mid = (lo + hi) / 2;
+        LocationFix *f = g_ptr_array_index(ds->locations, mid);
+        if (f->timestamp_ms < t) lo = mid + 1; else hi = mid;
+    }
+    LocationFix *best = NULL;
+    gint64 best_d = G_MAXINT64;
+    guint start = lo ? lo - 1 : 0;
+    for (guint k = start; k < ds->locations->len && k <= lo; k++) {
+        LocationFix *f = g_ptr_array_index(ds->locations, k);
+        gint64 d = llabs(f->timestamp_ms - t);
+        if (d < best_d) { best_d = d; best = f; }
+    }
+    return (best && best_d <= window_ms) ? best : NULL;
+}
+
+/* GPS fixes are kept only where they matter: nearest fix within 5 s is
+ * stamped onto each WiFi scan and each annotation; unused fixes are pruned
+ * once the import completes. */
+static void attach_range_locations(Dataset *ds) {
+    if (!ds->locations || !ds->locations->len) return;
+    g_ptr_array_sort(ds->locations, location_fix_cmp);
+    for (guint i = 0; i < ds->records->len; i++) {
+        WifiRecord *r = g_ptr_array_index(ds->records, i);
+        if (r->has_location || !r->timestamp_ms) continue;
+        LocationFix *f = nearest_location(ds, r->timestamp_ms, 5000);
+        if (f) {
+            r->has_location = TRUE;
+            r->latitude = f->latitude;
+            r->longitude = f->longitude;
+            r->loc_accuracy = f->h_accuracy;
+            f->used = TRUE;
+        }
+    }
+    for (guint i = 0; i < ds->annotations->len; i++) {
+        Annotation *a = g_ptr_array_index(ds->annotations, i);
+        if (a->has_location || !a->timestamp_ms) continue;
+        LocationFix *f = nearest_location(ds, a->timestamp_ms, 5000);
+        if (f) {
+            a->has_location = TRUE;
+            a->latitude = f->latitude;
+            a->longitude = f->longitude;
+            a->loc_accuracy = f->h_accuracy;
+            f->used = TRUE;
+        }
+    }
+}
+
+static void dataset_prune_locations(Dataset *ds) {
+    if (!ds->locations) return;
+    guint w = 0;
+    for (guint i = 0; i < ds->locations->len; i++) {
+        LocationFix *f = g_ptr_array_index(ds->locations, i);
+        if (f->used) {
+            if (w != i) g_ptr_array_index(ds->locations, w) = f;
+            w++;
+        } else {
+            location_fix_free(f);
+        }
+    }
+    for (guint i = w; i < ds->locations->len; i++)
+        g_ptr_array_index(ds->locations, i) = NULL;
+    g_ptr_array_set_size(ds->locations, w);
 }
 
 static void parse_json_rows(Dataset *ds, JsonArray *rows, const gchar *source,
@@ -644,9 +817,12 @@ static void parse_json_rows(Dataset *ds, JsonArray *rows, const gchar *source,
         } else if (row_is_metadata(o)) {
             add_metadata_object(ds, o);
             counts->metadata++;
+        } else if (row_is_location(o)) {
+            dataset_stage_location(ds, location_from_object(o, source, i));
         }
     }
     attach_range_annotations(ds, first_annotation);
+    attach_range_locations(ds);
 }
 
 static void parse_json_text(Dataset *ds, const gchar *text, gssize length,
@@ -716,7 +892,11 @@ static GPtrArray *csv_parse_rows(const gchar *text, gssize length) {
             }
             continue;
         }
-        if (c == '"') { in_quotes = TRUE; continue; }
+        if (c == '"') {
+            if (cell->len == 0) in_quotes = TRUE;   /* quote opens only at field start */
+            else g_string_append_c(cell, '"');      /* stray mid-field quote is literal */
+            continue;
+        }
         if (c == ',') { g_ptr_array_add(row, g_string_free(cell, FALSE)); cell = g_string_new(""); continue; }
         if (c == '\r') {
             if (i + 1 < length && text[i + 1] == '\n') i++;
@@ -808,12 +988,15 @@ static void parse_csv_text(Dataset *ds, const gchar *text, gssize length,
         } else if (row_is_annotation(o)) {
             if (dataset_add_annotation_unique(ds, annotation_from_object(o, source, r - 1)))
                 counts->annotations++;
+        } else if (row_is_location(o)) {
+            dataset_stage_location(ds, location_from_object(o, source, r - 1));
         }
         json_object_unref(o);
     }
     g_hash_table_destroy(index);
     g_ptr_array_unref(rows);
     attach_range_annotations(ds, ds->annotations->len - counts->annotations);
+    attach_range_locations(ds);
 }
 
 /* ------------------------------------------------------------------ */
@@ -904,6 +1087,8 @@ gboolean dataset_import_archive_memory(Dataset *ds, const gchar *data, gsize len
     attach_range_annotations(ds, annotations_before);
     /* notes read earlier (folder scan) may belong to records imported just now */
     attach_range_annotations(ds, 0);
+    attach_range_locations(ds);
+    dataset_prune_locations(ds);
 
     dataset_add_source(ds, source);
     dataset_build_networks(ds);
@@ -931,6 +1116,8 @@ gboolean dataset_import_text(Dataset *ds, const gchar *text, gssize length,
         return FALSE;
     }
     attach_range_annotations(ds, 0);
+    attach_range_locations(ds);
+    dataset_prune_locations(ds);
     dataset_add_source(ds, source);
     dataset_build_networks(ds);
     return TRUE;
@@ -975,6 +1162,7 @@ gboolean dataset_import_annotations_file(Dataset *ds, const gchar *path,
             if (dataset_add_annotation_unique(ds, a)) n++;
         }
         attach_range_annotations(ds, first);
+        attach_range_locations(ds);
     }
     dataset_free(tmp);
     if (added) *added = n;

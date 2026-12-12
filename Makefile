@@ -17,7 +17,7 @@ BIN   = wifi-report-atlas
 TEST  = model_test
 DBTEST = db_test
 SRCS  = src/main.c src/model.c src/db.c
-HDRS  = src/model.h src/db.h
+HDRS  = src/model.h src/db.h src/oui_table.h
 TEST_LOG_DIR ?= ../wlan/logs
 
 .PHONY: all test clean

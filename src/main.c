@@ -28,7 +28,7 @@ enum {
 
 enum {
     OBS_SSID, OBS_BSSID, OBS_TAGS, OBS_CHANNEL, OBS_FREQUENCY, OBS_SIGNAL,
-    OBS_BAND, OBS_VENDOR, OBS_TIME, OBS_BG, OBS_POINTER, OBS_N
+    OBS_BAND, OBS_VENDOR, OBS_TIME, OBS_POSITION, OBS_BG, OBS_POINTER, OBS_N
 };
 
 enum {
@@ -37,7 +37,7 @@ enum {
 
 enum {
     NET_BSSID, NET_SSID, NET_OBS, NET_RANGE, NET_CHANNELS, NET_TAGS,
-    NET_FIRST, NET_VENDOR, NET_N
+    NET_FIRST, NET_VENDOR, NET_FIRST_POS, NET_LAST_POS, NET_N
 };
 
 typedef struct {
@@ -65,6 +65,11 @@ typedef struct {
     GtkWidget *band_combo;
     GtkWidget *channel_entry;
     GtkWidget *annotation_combo;
+    GtkWidget *source_combo;
+    gchar *source_filter;
+    GtkWidget *compare_list;
+    GtkWidget *db_search, *db_min_obs, *db_gps, *db_tag;
+    GtkWidget *db_stat[4];
     GtkWidget *breaker_toggle;
 
     GtkWidget *status_label;
@@ -212,6 +217,9 @@ static void on_destroy(GtkWidget *widget, gpointer data) {
 /* ------------------------------------------------------------------ */
 
 static gboolean record_matches(App *app, WifiRecord *r) {
+    if (app->source_filter && *app->source_filter &&
+        (!r->source_file || !strstr(r->source_file, app->source_filter)))
+        return FALSE;
     if (app->query && *app->query) {
         GString *hay = g_string_new("");
         g_string_append_printf(hay, "%s %s %s %s %s %s", r->ssid, r->bssid, r->vendor,
@@ -287,6 +295,8 @@ static void append_breaker_row(App *app, Annotation *ann) {
     gchar *meta = g_strdup_printf("%s · %s", ann->source_file ? ann->source_file : "manual",
                                   ann->time_raw ? ann->time_raw : "");
     (void)meta;
+    gchar *pos = ann->has_location ? g_strdup_printf("%.5f, %.5f", ann->latitude, ann->longitude) : g_strdup("—");
+    gchar *when = format_timestamp(ann->timestamp_ms, ann->time_raw);
     gtk_list_store_set(app->store_obs, &iter,
                        OBS_SSID, text,
                        OBS_BSSID, "",
@@ -296,12 +306,15 @@ static void append_breaker_row(App *app, Annotation *ann) {
                        OBS_SIGNAL, "",
                        OBS_BAND, "",
                        OBS_VENDOR, "",
-                       OBS_TIME, ann->time_raw ? ann->time_raw : "",
+                       OBS_TIME, when,
+                       OBS_POSITION, pos,
                        OBS_BG, NULL,
                        OBS_POINTER, NULL,
                        -1);
     g_free(text);
     g_free(meta);
+    g_free(pos);
+    g_free(when);
 }
 
 static void rebuild_observations(App *app) {
@@ -360,6 +373,7 @@ static void rebuild_observations(App *app) {
         gchar *freq = r->has_frequency ? g_strdup_printf("%g MHz", r->frequency) : g_strdup("—");
         gchar *signal = signal_text(r->has_level, r->level);
         gchar *time = format_timestamp(r->timestamp_ms, r->time_raw);
+        gchar *position = r->has_location ? g_strdup_printf("%.5f, %.5f", r->latitude, r->longitude) : g_strdup("—");
         gtk_list_store_set(app->store_obs, &iter,
                            OBS_SSID, r->ssid,
                            OBS_BSSID, *r->bssid ? r->bssid : "—",
@@ -370,6 +384,7 @@ static void rebuild_observations(App *app) {
                            OBS_BAND, r->band,
                            OBS_VENDOR, r->vendor,
                            OBS_TIME, time,
+                           OBS_POSITION, position,
                            OBS_BG, NULL,
                            OBS_POINTER, r,
                            -1);
@@ -378,6 +393,7 @@ static void rebuild_observations(App *app) {
         g_free(freq);
         g_free(signal);
         g_free(time);
+        g_free(position);
     }
     /* the SECURITY column is as wide as the longest full tag list */
     if (sec_width > 0)
@@ -420,28 +436,181 @@ static void rebuild_groups(App *app, gboolean by_bssid) {
     g_ptr_array_unref(aggregates);
 }
 
+static void rebuild_all(App *app);
+static void rebuild_networks(App *app);
+
+static void on_db_filter_changed(GtkWidget *w, gpointer data) {
+    (void)w;
+    rebuild_networks((App *)data);
+}
+
+static gboolean db_row_matches(App *app, const gchar *ssid, const gchar *bssid,
+                               const gchar *vendor, const gchar *tags,
+                               guint obs, gboolean has_loc) {
+    if (app->db_min_obs &&
+        obs < (guint)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(app->db_min_obs))) return FALSE;
+    if (app->db_gps && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->db_gps)) && !has_loc) return FALSE;
+    if (app->db_tag) {
+        gchar *t = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->db_tag));
+        gboolean ok = !t || !*t || g_strcmp0(t, "All tags") == 0 || (tags && strstr(tags, t));
+        g_free(t);
+        if (!ok) return FALSE;
+    }
+    if (app->db_search) {
+        const gchar *q = gtk_entry_get_text(GTK_ENTRY(app->db_search));
+        if (q && *q) {
+            gchar *hay = g_strdup_printf("%s %s %s %s", ssid ? ssid : "", bssid ? bssid : "",
+                                         vendor ? vendor : "", tags ? tags : "");
+            gchar *low = g_utf8_strdown(hay, -1);
+            gchar *ql = g_utf8_strdown(q, -1);
+            gboolean found = strstr(low, ql) != NULL;
+            g_free(hay); g_free(low); g_free(ql);
+            if (!found) return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static void on_source_changed(GtkWidget *w, gpointer data) {
+    (void)w;
+    App *app = data;
+    gchar *sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->source_combo));
+    g_free(app->source_filter);
+    app->source_filter = sel;
+    rebuild_all(app);
+}
+
+static void populate_source_combo(App *app) {
+    if (!app->source_combo) return;
+    gchar *keep = g_strdup(app->source_filter ? app->source_filter : "");
+    g_signal_handlers_block_by_func(app->source_combo, (gpointer)on_source_changed, app);
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app->source_combo));
+    for (guint i = 0; i < app->ds->sources->len; i++) {
+        gchar *base = g_path_get_basename(g_ptr_array_index(app->ds->sources, i));
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->source_combo), base);
+        g_free(base);
+    }
+    gint n = app->ds->sources->len;
+    gint active = n ? n - 1 : -1;
+    for (gint i = 0; i < n; i++) {
+        gchar *t = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->source_combo));
+        (void)t;
+        GtkTreeModel *m = gtk_combo_box_get_model(GTK_COMBO_BOX(app->source_combo));
+        GtkTreeIter it; gchar *text = NULL;
+        gtk_tree_model_iter_nth_child(m, &it, NULL, i);
+        gtk_tree_model_get(m, &it, 0, &text, -1);
+        if (keep && *keep && g_strcmp0(text, keep) == 0) active = i;
+        g_free(text);
+    }
+    if (n) gtk_combo_box_set_active(GTK_COMBO_BOX(app->source_combo), active);
+    g_signal_handlers_unblock_by_func(app->source_combo, (gpointer)on_source_changed, app);
+    gchar *sel = n ? gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->source_combo)) : NULL;
+    g_free(app->source_filter);
+    app->source_filter = sel;
+    g_free(keep);
+}
+
+static void populate_compare_list(App *app) {
+    if (!app->compare_list) return;
+    GList *ch = gtk_container_get_children(GTK_CONTAINER(app->compare_list));
+    for (GList *l = ch; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
+    g_list_free(ch);
+    for (guint i = 0; i < app->ds->sources->len; i++) {
+        const gchar *s = g_ptr_array_index(app->ds->sources, i);
+        gchar *base = g_path_get_basename(s);
+        GtkWidget *cb = gtk_check_button_new_with_label(base);
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cb), TRUE);
+        g_object_set_data_full(G_OBJECT(cb), "src", g_strdup(s), g_free);
+        gtk_list_box_insert(GTK_LIST_BOX(app->compare_list), cb, -1);
+        g_free(base);
+    }
+    gtk_widget_show_all(app->compare_list);
+}
+
+static void populate_db_tag_combo(App *app) {
+    if (!app->db_tag || !app->tag_combo) return;
+    gchar *keep = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->db_tag));
+    g_signal_handlers_block_by_func(app->db_tag, (gpointer)on_db_filter_changed, app);
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app->db_tag));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->db_tag), "All tags");
+    GtkTreeModel *m = gtk_combo_box_get_model(GTK_COMBO_BOX(app->tag_combo));
+    gint n = gtk_tree_model_iter_n_children(m, NULL);
+    gint active = 0;
+    for (gint i = 1; i < n; i++) {
+        GtkTreeIter it; gchar *text = NULL;
+        gtk_tree_model_iter_nth_child(m, &it, NULL, i);
+        gtk_tree_model_get(m, &it, 0, &text, -1);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->db_tag), text);
+        if (keep && g_strcmp0(text, keep) == 0) active = i;
+        g_free(text);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(app->db_tag), active);
+    g_signal_handlers_unblock_by_func(app->db_tag, (gpointer)on_db_filter_changed, app);
+    g_free(keep);
+}
+
+static void on_compare_run(GtkButton *b, gpointer data) {
+    (void)b;
+    App *app = data;
+    GPtrArray *sel = g_ptr_array_new();
+    GList *ch = gtk_container_get_children(GTK_CONTAINER(app->compare_list));
+    for (GList *l = ch; l; l = l->next)
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(l->data)))
+            g_ptr_array_add(sel, (gpointer)g_object_get_data(G_OBJECT(l->data), "src"));
+    g_list_free(ch);
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(app->compare_output));
+    gtk_text_buffer_set_text(buf, "", -1);
+    if (sel->len < 2) {
+        gtk_text_buffer_set_text(buf, "Select at least two captures to compare.", -1);
+        g_ptr_array_free(sel, TRUE);
+        return;
+    }
+    GtkTextIter end;
+    for (guint i = 0; i < sel->len; i++)
+        for (guint j = i + 1; j < sel->len; j++) {
+            CompareResult *r = compare_captures(app->ds, g_ptr_array_index(sel, i),
+                                                g_ptr_array_index(sel, j), 90);
+            if (!r) continue;
+            gchar *ba = g_path_get_basename(g_ptr_array_index(sel, i));
+            gchar *bb = g_path_get_basename(g_ptr_array_index(sel, j));
+            gchar *block = g_strdup_printf("%s  ×  %s\nverdict: %s | jaccard %.3f | common %u | strong %u | rare %u\n%s\n\n",
+                                           ba, bb, r->verdict, r->jaccard,
+                                           r->common_bssids->len, r->strong_matches->len,
+                                           r->rare_matches->len, r->summary);
+            g_free(ba); g_free(bb);
+            gtk_text_buffer_get_end_iter(buf, &end);
+            gtk_text_buffer_insert(buf, &end, block, -1);
+            g_free(block);
+            compare_result_free(r);
+        }
+    g_ptr_array_free(sel, TRUE);
+}
+
 static void rebuild_networks(App *app) {
     gtk_list_store_clear(app->store_network);
-
     gboolean from_db = app->db_toggle &&
         gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->db_toggle));
+    guint n_net = 0, n_obs = 0, n_vend = 0, n_gps = 0;
 
     if (from_db) {
         guint count = 0;
         gchar *error = NULL;
         GPtrArray *rows = wifi_db_load_networks(app->db_path, &count, &error);
-        if (error) {
-            set_status(app, "DB: %s", error);
-            g_free(error);
-        }
+        if (error) { set_status(app, "DB: %s", error); g_free(error); }
         for (guint i = 0; i < rows->len; i++) {
             DbNetwork *n = g_ptr_array_index(rows, i);
+            n_net++; n_obs += n->obs_count;
+            if (n->vendor && *n->vendor && g_strcmp0(n->vendor, "Unknown OUI") != 0 &&
+                !g_str_has_prefix(n->vendor, "Randomized")) n_vend++;
+            if (n->has_first_loc) n_gps++;
+            if (!db_row_matches(app, n->ssid, n->bssid, n->vendor, n->security_tags,
+                                n->obs_count, n->has_first_loc)) continue;
             gchar *range = n->has_signal
-                ? g_strdup_printf("%g … %g (avg %.1f)", n->signal_min, n->signal_max,
-                                  n->signal_avg ? n->signal_avg : 0)
+                ? g_strdup_printf("%g … %g (avg %.1f)", n->signal_min, n->signal_max, n->signal_avg)
                 : g_strdup("—");
-            gchar *tags = n->security_tags && *n->security_tags
-                ? g_strdup(n->security_tags) : g_strdup("—");
+            gchar *tags = n->security_tags && *n->security_tags ? g_strdup(n->security_tags) : g_strdup("—");
+            gchar *fpos = n->has_first_loc ? g_strdup_printf("%.5f, %.5f", n->first_lat, n->first_lon) : g_strdup("—");
+            gchar *lpos = n->has_last_loc ? g_strdup_printf("%.5f, %.5f", n->last_lat, n->last_lon) : g_strdup("—");
             GtkTreeIter iter;
             gtk_list_store_append(app->store_network, &iter);
             gtk_list_store_set(app->store_network, &iter,
@@ -451,50 +620,58 @@ static void rebuild_networks(App *app) {
                                NET_RANGE, range,
                                NET_CHANNELS, *n->channels ? n->channels : "—",
                                NET_TAGS, tags,
-                               NET_FIRST, n->first_seen_text && *n->first_seen_text
-                                   ? n->first_seen_text : "—",
+                               NET_FIRST, n->first_seen_text && *n->first_seen_text ? n->first_seen_text : "—",
                                NET_VENDOR, n->vendor,
+                               NET_FIRST_POS, fpos,
+                               NET_LAST_POS, lpos,
                                -1);
-            g_free(range);
-            g_free(tags);
+            g_free(range); g_free(tags); g_free(fpos); g_free(lpos);
         }
         g_ptr_array_unref(rows);
-        return;
+    } else {
+        guint count = 0;
+        NetworkEntry **entries = dataset_networks_sorted(app->ds, &count);
+        for (guint i = 0; i < count; i++) {
+            NetworkEntry *e = entries[i];
+            n_net++; n_obs += e->obs_count;
+            if (e->vendor && *e->vendor && g_strcmp0(e->vendor, "Unknown OUI") != 0 &&
+                !g_str_has_prefix(e->vendor, "Randomized")) n_vend++;
+            if (e->has_first_loc) n_gps++;
+            gchar *tagstr = tags_join(e->tags, 0, FALSE);
+            if (!db_row_matches(app, e->ssid, e->bssid, e->vendor, tagstr,
+                                e->obs_count, e->has_first_loc)) { g_free(tagstr); continue; }
+            gchar *range = e->has_level
+                ? g_strdup_printf("%g … %g (avg %.1f)", e->min_level, e->max_level,
+                                  e->level_samples ? e->sum_level / (gdouble)e->level_samples : 0.0)
+                : g_strdup("—");
+            gchar *channels = channels_join(e->channels, 8);
+            gchar *first = format_timestamp(e->first_seen, "");
+            gchar *fpos = e->has_first_loc ? g_strdup_printf("%.5f, %.5f", e->first_lat, e->first_lon) : g_strdup("—");
+            gchar *lpos = e->has_last_loc ? g_strdup_printf("%.5f, %.5f", e->last_lat, e->last_lon) : g_strdup("—");
+            GtkTreeIter iter;
+            gtk_list_store_append(app->store_network, &iter);
+            gtk_list_store_set(app->store_network, &iter,
+                               NET_BSSID, e->bssid,
+                               NET_SSID, e->ssid,
+                               NET_OBS, e->obs_count,
+                               NET_RANGE, range,
+                               NET_CHANNELS, channels,
+                               NET_TAGS, tagstr,
+                               NET_FIRST, first,
+                               NET_VENDOR, e->vendor,
+                               NET_FIRST_POS, fpos,
+                               NET_LAST_POS, lpos,
+                               -1);
+            g_free(range); g_free(channels); g_free(first); g_free(tagstr); g_free(fpos); g_free(lpos);
+        }
+        network_entries_free(entries);
     }
-
-    guint count = 0;
-    NetworkEntry **entries = dataset_networks_sorted(app->ds, &count);
-    for (guint i = 0; i < count; i++) {
-        NetworkEntry *e = entries[i];
-        gchar *range;
-        if (e->has_level)
-            range = g_strdup_printf("%g … %g (avg %.1f)", e->min_level, e->max_level,
-                                    e->level_samples
-                                        ? e->sum_level / (gdouble)e->level_samples
-                                        : 0.0);
-        else
-            range = g_strdup("—");
-        gchar *channels = channels_join(e->channels, 8);
-        gchar *tags = tags_join(e->tags, 4, TRUE);
-        gchar *first = format_timestamp(e->first_seen, "");
-        GtkTreeIter iter;
-        gtk_list_store_append(app->store_network, &iter);
-        gtk_list_store_set(app->store_network, &iter,
-                           NET_BSSID, e->bssid,
-                           NET_SSID, e->ssid,
-                           NET_OBS, e->obs_count,
-                           NET_RANGE, range,
-                           NET_CHANNELS, channels,
-                           NET_TAGS, tags,
-                           NET_FIRST, first,
-                           NET_VENDOR, e->vendor,
-                           -1);
-        g_free(range);
-        g_free(channels);
-        g_free(tags);
-        g_free(first);
+    gchar *vals[4] = { g_strdup_printf("%u", n_net), g_strdup_printf("%u", n_obs),
+                       g_strdup_printf("%u", n_vend), g_strdup_printf("%u", n_gps) };
+    for (guint i = 0; i < 4; i++) {
+        if (app->db_stat[i]) gtk_label_set_text(GTK_LABEL(app->db_stat[i]), vals[i]);
+        g_free(vals[i]);
     }
-    network_entries_free(entries);
 }
 
 static void refresh_db_info(App *app) {
@@ -1107,17 +1284,7 @@ static void rebuild_compare_sources(App *app) {
     gtk_combo_box_set_active(GTK_COMBO_BOX(app->compare_b), 0);
 }
 
-static void combo_ellipsize(GtkWidget *combo) {
-    GList *cells = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(combo));
-    if (cells) {
-        g_object_set(cells->data,
-                     "ellipsize", PANGO_ELLIPSIZE_END,
-                     "width-chars", 18,
-                     "max-width-chars", 30,
-                     NULL);
-        g_list_free(cells);
-    }
-}
+
 
 static void run_compare(App *app) {
     gchar *a = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->compare_a));
@@ -1589,11 +1756,7 @@ static void on_breaker_toggled(GtkWidget *widget, gpointer data) {
         set_status(app, "Annotation breakers appear while the stream is sorted by capture time (click CAPTURED).");
 }
 
-static void on_compare_run(GtkButton *button, gpointer data) {
-    (void)button;
-    App *app = data;
-    run_compare(app);
-}
+
 
 static void on_page_switch(GtkNotebook *notebook, GtkWidget *page, guint page_num,
                            gpointer data) {
@@ -1768,7 +1931,7 @@ static GtkWidget *build_observation_page(App *app) {
     app->store_obs = gtk_list_store_new(OBS_N,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_POINTER);
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_POINTER);
     app->tree_obs = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app->store_obs));
     gtk_tree_view_set_headers_clickable(GTK_TREE_VIEW(app->tree_obs), TRUE);
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(app->tree_obs), TRUE);
@@ -1799,6 +1962,7 @@ static GtkWidget *build_observation_page(App *app) {
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "BAND", OBS_BAND, 85, FALSE, 0);
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "OUI / VENDOR", OBS_VENDOR, 135, TRUE, SORT_VENDOR);
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "CAPTURED", OBS_TIME, 150, TRUE, SORT_TIMESTAMP);
+    add_column(app, GTK_TREE_VIEW(app->tree_obs), "POSITION", OBS_POSITION, 170, FALSE, 0);
 
     GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_obs));
     g_signal_connect(selection, "changed", G_CALLBACK(on_obs_selection_changed), app);
@@ -1833,7 +1997,41 @@ static GtkWidget *build_group_page(App *app, gboolean by_bssid) {
 static GtkWidget *build_network_page(App *app) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 
-    /* persistent SQLite info bar */
+    GtkWidget *ov = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    add_class(ov, "db-bar");
+    gtk_container_set_border_width(GTK_CONTAINER(ov), 8);
+    const gchar *titles[4] = { "Networks", "Observations", "Vendors", "With GPS" };
+    for (guint i = 0; i < 4; i++) {
+        GtkWidget *cell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_box_pack_start(GTK_BOX(cell), label_new(titles[i], "stat-label", 0), FALSE, FALSE, 0);
+        app->db_stat[i] = label_new("0", "stat-value", 0);
+        gtk_box_pack_start(GTK_BOX(cell), app->db_stat[i], FALSE, FALSE, 0);
+        gtk_widget_set_hexpand(cell, TRUE);
+        gtk_box_pack_start(GTK_BOX(ov), cell, TRUE, TRUE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(box), ov, FALSE, FALSE, 0);
+
+    GtkWidget *fr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(fr), 6);
+    app->db_search = gtk_search_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->db_search), "Filter SSID, BSSID, vendor, tag");
+    gtk_widget_set_hexpand(app->db_search, TRUE);
+    g_signal_connect(app->db_search, "search-changed", G_CALLBACK(on_db_filter_changed), app);
+    gtk_box_pack_start(GTK_BOX(fr), app->db_search, TRUE, TRUE, 0);
+    app->db_min_obs = gtk_spin_button_new_with_range(0, 1000000, 1);
+    gtk_widget_set_tooltip_text(app->db_min_obs, "Minimum observations");
+    g_signal_connect(app->db_min_obs, "value-changed", G_CALLBACK(on_db_filter_changed), app);
+    gtk_box_pack_start(GTK_BOX(fr), app->db_min_obs, FALSE, FALSE, 0);
+    app->db_gps = gtk_check_button_new_with_label("GPS only");
+    g_signal_connect(app->db_gps, "toggled", G_CALLBACK(on_db_filter_changed), app);
+    gtk_box_pack_start(GTK_BOX(fr), app->db_gps, FALSE, FALSE, 0);
+    app->db_tag = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->db_tag), "All tags");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(app->db_tag), 0);
+    g_signal_connect(app->db_tag, "changed", G_CALLBACK(on_db_filter_changed), app);
+    gtk_box_pack_start(GTK_BOX(fr), app->db_tag, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), fr, FALSE, FALSE, 0);
+
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     add_class(bar, "db-bar");
     app->db_toggle = gtk_check_button_new_with_label("Show persistent DB (all imports)");
@@ -1849,23 +2047,33 @@ static GtkWidget *build_network_page(App *app) {
     gtk_box_pack_start(GTK_BOX(box), bar, FALSE, FALSE, 0);
 
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
-                                   GTK_POLICY_ALWAYS, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_ALWAYS, GTK_POLICY_AUTOMATIC);
     gtk_widget_set_hexpand(scrolled, TRUE);
     gtk_widget_set_vexpand(scrolled, TRUE);
     app->store_network = gtk_list_store_new(NET_N,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_UINT, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
-    app->tree_network = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app->store_network));
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_STRING, G_TYPE_STRING);
+    GtkTreeModel *net_sort = gtk_tree_model_sort_new_with_model(GTK_TREE_MODEL(app->store_network));
+    app->tree_network = gtk_tree_view_new_with_model(net_sort);
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(app->tree_network), TRUE);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "BSSID", NET_BSSID, 145, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "SSID", NET_SSID, 160, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "OBS", NET_OBS, 60, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "SIGNAL RANGE", NET_RANGE, 190, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "CHANNELS", NET_CHANNELS, 150, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "SECURITY TAGS", NET_TAGS, 220, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "FIRST SEEN", NET_FIRST, 150, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_network), "VENDOR", NET_VENDOR, 170, FALSE, 0);
+    {
+        const struct { const gchar *title; gint col; gint width; } ncols[] = {
+            { "BSSID", NET_BSSID, 145 }, { "SSID", NET_SSID, 160 }, { "OBS", NET_OBS, 60 },
+            { "SIGNAL RANGE", NET_RANGE, 190 }, { "CHANNELS", NET_CHANNELS, 150 },
+            { "SECURITY TAGS", NET_TAGS, 220 }, { "FIRST SEEN", NET_FIRST, 150 },
+            { "VENDOR", NET_VENDOR, 170 }, { "FIRST POS", NET_FIRST_POS, 150 },
+            { "LAST POS", NET_LAST_POS, 150 },
+        };
+        for (guint i = 0; i < G_N_ELEMENTS(ncols); i++) {
+            GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
+                ncols[i].title, gtk_cell_renderer_text_new(), "text", ncols[i].col, NULL);
+            gtk_tree_view_column_set_resizable(col, TRUE);
+            gtk_tree_view_column_set_min_width(col, ncols[i].width);
+            gtk_tree_view_column_set_sort_column_id(col, ncols[i].col);
+            gtk_tree_view_append_column(GTK_TREE_VIEW(app->tree_network), col);
+        }
+    }
     gtk_container_add(GTK_CONTAINER(scrolled), app->tree_network);
     gtk_box_pack_start(GTK_BOX(box), scrolled, TRUE, TRUE, 0);
     return box;
@@ -1874,34 +2082,22 @@ static GtkWidget *build_network_page(App *app) {
 static GtkWidget *build_compare_page(App *app) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(box), 10);
-
-    GtkWidget *controls = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *label_a = gtk_label_new("Capture A");
-    GtkWidget *label_b = gtk_label_new("Capture B");
-    app->compare_a = gtk_combo_box_text_new();
-    app->compare_b = gtk_combo_box_text_new();
-    combo_ellipsize(app->compare_a);
-    combo_ellipsize(app->compare_b);
-    GtkWidget *run = gtk_button_new_with_label("Run co-location check");
+    GtkWidget *hint = label_new_wrap("Tick any number of imported captures; the co-location check runs for every pair "
+                                     "(BSSID overlap, strong-signal co-visibility ≤ -65 dBm within 90 s, rare APs, annotation timing).",
+                                     "muted", 0);
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
+    GtkWidget *sl = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sl), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(sl, -1, 130);
+    app->compare_list = gtk_list_box_new();
+    gtk_container_add(GTK_CONTAINER(sl), app->compare_list);
+    gtk_box_pack_start(GTK_BOX(box), sl, FALSE, FALSE, 0);
+    GtkWidget *run = gtk_button_new_with_label("Run co-location check on selected");
     add_class(run, "primary");
     g_signal_connect(run, "clicked", G_CALLBACK(on_compare_run), app);
-    gtk_widget_set_hexpand(app->compare_a, TRUE);
-    gtk_widget_set_hexpand(app->compare_b, TRUE);
-    gtk_box_pack_start(GTK_BOX(controls), label_a, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(controls), app->compare_a, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(controls), label_b, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(controls), app->compare_b, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(controls), run, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), controls, FALSE, FALSE, 0);
-
-    GtkWidget *hint = label_new_wrap("Pick two imported captures and run the check. It combines BSSID overlap, "
-                                    "strong-signal co-visibility (≤ -65 dBm within 90 s), rare APs and annotation timing.",
-                                    "muted", 0);
-    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
-
+    gtk_box_pack_start(GTK_BOX(box), run, FALSE, FALSE, 0);
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
-                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     gtk_widget_set_hexpand(scrolled, TRUE);
     gtk_widget_set_vexpand(scrolled, TRUE);
     app->compare_output = gtk_text_view_new();
@@ -2052,6 +2248,9 @@ static void populate_tag_combo(App *app) {
         app->tag_filter = g_strdup("all");
     }
     g_free(keep);
+    populate_source_combo(app);
+    populate_compare_list(app);
+    populate_db_tag_combo(app);
 }
 
 static void on_import_accel(GtkAccelGroup *group, GObject *acceleratable,
@@ -2150,6 +2349,12 @@ static void build_ui(App *app) {
     gtk_widget_set_size_request(app->annotation_combo, 175, -1);
     gtk_widget_set_tooltip_text(app->annotation_combo, "Filter by annotation state");
     gtk_box_pack_start(GTK_BOX(filter_row), app->annotation_combo, FALSE, FALSE, 0);
+
+    app->source_combo = gtk_combo_box_text_new();
+    gtk_widget_set_size_request(app->source_combo, 200, -1);
+    gtk_widget_set_tooltip_text(app->source_combo, "Capture shown in Observations");
+    g_signal_connect(app->source_combo, "changed", G_CALLBACK(on_source_changed), app);
+    gtk_box_pack_start(GTK_BOX(filter_row), app->source_combo, FALSE, FALSE, 0);
 
     GtkWidget *reset = gtk_button_new_with_label("Reset");
     gtk_widget_set_tooltip_text(reset, "Clear all filters");
@@ -2297,7 +2502,7 @@ int main(int argc, char **argv) {
     app->ds = dataset_new();
     app->filtered = g_ptr_array_new();
     app->sort_key = SORT_TIMESTAMP;
-    app->sort_ascending = FALSE;
+    app->sort_ascending = TRUE;
     app->query = g_strdup("");
     app->tag_filter = g_strdup("all");
     app->band_filter = g_strdup("all");

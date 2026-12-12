@@ -11,6 +11,18 @@
 #define WIFI_ATLAS_FORMAT "wifi-report-atlas/v1"
 
 typedef struct {
+    gint64 timestamp_ms;
+    gchar *time_raw;
+    gdouble latitude, longitude;
+    gboolean has_altitude;
+    gdouble altitude;
+    gdouble h_accuracy;       /* metres, 0 = unknown */
+    gdouble speed, bearing;
+    gchar *source_file;
+    gboolean used;            /* attached to a scan or note */
+} LocationFix;
+
+typedef struct {
     gchar *id;
     gchar *ssid;
     gchar *bssid;
@@ -30,6 +42,9 @@ typedef struct {
     gchar *source_file;
     guint row_index;
     GPtrArray *annotation_ids; /* gchar* */
+    gboolean has_location;
+    gdouble latitude, longitude;
+    gdouble loc_accuracy;     /* metres, 0 = unknown */
 } WifiRecord;
 
 typedef struct {
@@ -40,6 +55,9 @@ typedef struct {
     gchar *source_file;
     GPtrArray *record_ids;    /* gchar* */
     gboolean explicit_records; /* rows were chosen by id (export / manual note): never re-attach by time */
+    gboolean has_location;
+    gdouble latitude, longitude;
+    gdouble loc_accuracy;     /* metres, 0 = unknown */
 } Annotation;
 
 typedef struct {
@@ -59,6 +77,10 @@ typedef struct {
     GArray *frequencies;      /* gint */
     GPtrArray *tags;          /* gchar* */
     GPtrArray *sources;       /* gchar* */
+    gboolean has_first_loc;
+    gdouble first_lat, first_lon;
+    gboolean has_last_loc;
+    gdouble last_lat, last_lon;
 } NetworkEntry;
 
 typedef struct {
@@ -71,6 +93,7 @@ typedef struct {
     guint manual_annotation_counter;
     GHashTable *record_keys;   /* import-time dedupe set: time|bssid|freq|level|ssid */
     guint duplicate_records;   /* identical observations skipped (e.g. JSON + ZIP of one session) */
+    GPtrArray *locations;     /* LocationFix* — staged at import, pruned to used fixes */
 } Dataset;
 
 typedef struct {
@@ -195,6 +218,7 @@ const gchar *dataset_sample_json(void);
 /* ---------- record helpers ---------- */
 WifiRecord *record_new(void);
 void record_free(gpointer p);
+void location_fix_free(gpointer p);
 Annotation *annotation_new(void);
 void annotation_free(gpointer p);
 void network_entry_free(gpointer p);
