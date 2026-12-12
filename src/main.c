@@ -1752,6 +1752,7 @@ static GtkTreeViewColumn *add_column(App *app, GtkTreeView *view, const gchar *t
     g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
     GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes(
         title, renderer, "text", id, NULL);
+    g_object_set_data(G_OBJECT(column), "copy-model-column", GINT_TO_POINTER(id + 1));
     gtk_tree_view_column_set_resizable(column, TRUE);
     gtk_tree_view_column_set_min_width(column, min_width);
     if (sortable) {
@@ -1761,6 +1762,124 @@ static GtkTreeViewColumn *add_column(App *app, GtkTreeView *view, const gchar *t
     }
     gtk_tree_view_append_column(view, column);
     return column;
+}
+
+
+static void append_tsv_field(GString *out, const gchar *text) {
+    for (const gchar *p = text ? text : ""; *p; p++) {
+        if (*p == '\\t' || *p == '\\n' || *p == '\\r')
+            g_string_append_c(out, ' ');
+        else
+            g_string_append_c(out, *p);
+    }
+}
+
+static gchar *tree_value_to_string(GtkTreeModel *model, GtkTreeIter *iter, gint column) {
+    GValue value = G_VALUE_INIT;
+    gtk_tree_model_get_value(model, iter, column, &value);
+
+    gchar *text = NULL;
+    if (G_VALUE_HOLDS_STRING(&value)) {
+        text = g_value_dup_string(&value);
+    } else {
+        GValue converted = G_VALUE_INIT;
+        g_value_init(&converted, G_TYPE_STRING);
+        if (g_value_transform(&value, &converted))
+            text = g_value_dup_string(&converted);
+        g_value_unset(&converted);
+    }
+    if (!text) text = g_strdup("");
+    g_value_unset(&value);
+    return text;
+}
+
+static void append_tree_row_tsv(GString *out, GtkTreeModel *model, GtkTreeIter *iter,
+                                GPtrArray *columns) {
+    for (guint i = 0; i < columns->len; i++) {
+        if (i) g_string_append_c(out, '\\t');
+        gint model_column = GPOINTER_TO_INT(g_ptr_array_index(columns, i)) - 1;
+        gchar *value = tree_value_to_string(model, iter, model_column);
+        append_tsv_field(out, value);
+        g_free(value);
+    }
+    g_string_append_c(out, '\\n');
+}
+
+static void on_copy_table_clicked(GtkButton *button, gpointer data) {
+    (void)button;
+    GtkTreeView *view = GTK_TREE_VIEW(data);
+    GtkTreeModel *model = gtk_tree_view_get_model(view);
+    if (!model) return;
+
+    GPtrArray *columns = g_ptr_array_new();
+    GList *view_columns = gtk_tree_view_get_columns(view);
+    GString *text = g_string_new("");
+
+    for (GList *l = view_columns; l; l = l->next) {
+        GtkTreeViewColumn *column = GTK_TREE_VIEW_COLUMN(l->data);
+        gpointer encoded = g_object_get_data(G_OBJECT(column), "copy-model-column");
+        if (!gtk_tree_view_column_get_visible(column) || !encoded) continue;
+        if (columns->len) g_string_append_c(text, '\\t');
+        append_tsv_field(text, gtk_tree_view_column_get_title(column));
+        g_ptr_array_add(columns, encoded);
+    }
+    g_list_free(view_columns);
+
+    if (columns->len == 0) {
+        g_string_free(text, TRUE);
+        g_ptr_array_free(columns, TRUE);
+        return;
+    }
+    g_string_append_c(text, '\\n');
+
+    GtkTreeSelection *selection = gtk_tree_view_get_selection(view);
+    GtkTreeModel *selected_model = NULL;
+    GList *selected_rows = gtk_tree_selection_get_selected_rows(selection, &selected_model);
+    guint copied = 0;
+
+    if (selected_rows && selected_model == model) {
+        for (GList *l = selected_rows; l; l = l->next) {
+            GtkTreeIter iter;
+            if (gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)l->data)) {
+                append_tree_row_tsv(text, model, &iter, columns);
+                copied++;
+            }
+        }
+    } else {
+        GtkTreeIter iter;
+        gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+        while (valid) {
+            append_tree_row_tsv(text, model, &iter, columns);
+            copied++;
+            valid = gtk_tree_model_iter_next(model, &iter);
+        }
+    }
+
+    g_list_free_full(selected_rows, (GDestroyNotify)gtk_tree_path_free);
+    GtkClipboard *clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(clipboard, text->str, (gint)text->len);
+
+    g_string_free(text, TRUE);
+    g_ptr_array_free(columns, TRUE);
+}
+
+static GtkWidget *table_copy_button(GtkTreeView *view) {
+    GtkWidget *button = gtk_button_new_with_label("Copy table");
+    gtk_widget_set_tooltip_text(button,
+        "Copy selected row(s), or the entire displayed table when nothing is selected, as tab-separated text");
+    g_signal_connect(button, "clicked", G_CALLBACK(on_copy_table_clicked), view);
+    return button;
+}
+
+static GtkWidget *table_toolbar(GtkTreeView *view) {
+    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(bar), 4);
+    GtkWidget *hint = gtk_label_new("Select rows to copy only those; otherwise copies the whole table.");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0);
+    gtk_widget_set_hexpand(hint, TRUE);
+    gtk_box_pack_start(GTK_BOX(bar), hint, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(bar), table_copy_button(view), FALSE, FALSE, 0);
+    return bar;
 }
 
 static GtkWidget *build_stat_card(App *app, guint index, const gchar *title) {
@@ -1864,6 +1983,7 @@ static GtkWidget *build_overview_page(App *app) {
 }
 
 static GtkWidget *build_observation_page(App *app) {
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
                                    GTK_POLICY_ALWAYS, GTK_POLICY_AUTOMATIC);
@@ -1879,6 +1999,7 @@ static GtkWidget *build_observation_page(App *app) {
     g_object_set(ssid_renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
     GtkTreeViewColumn *ssid_column = gtk_tree_view_column_new_with_attributes(
         "SSID", ssid_renderer, "text", OBS_SSID, "cell-background", OBS_BG, NULL);
+    g_object_set_data(G_OBJECT(ssid_column), "copy-model-column", GINT_TO_POINTER(OBS_SSID + 1));
     gtk_tree_view_column_set_resizable(ssid_column, TRUE);
     gtk_tree_view_column_set_min_width(ssid_column, 130);
     gtk_tree_view_column_set_clickable(ssid_column, TRUE);
@@ -1899,7 +2020,11 @@ static GtkWidget *build_observation_page(App *app) {
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "FREQUENCY", OBS_FREQUENCY, 95, TRUE, SORT_FREQUENCY);
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "SIGNAL", OBS_SIGNAL, 85, TRUE, SORT_LEVEL);
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "BAND", OBS_BAND, 85, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(app->tree_obs), "OUI / VENDOR", OBS_VENDOR, 135, TRUE, SORT_VENDOR);
+    GtkTreeViewColumn *vendor_column = add_column(app, GTK_TREE_VIEW(app->tree_obs),
+                                                    "OUI REGISTRANT", OBS_VENDOR, 150, TRUE, SORT_VENDOR);
+    gtk_tree_view_column_set_widget(vendor_column, gtk_label_new("OUI REGISTRANT"));
+    gtk_widget_set_tooltip_text(gtk_tree_view_column_get_widget(vendor_column),
+        "IEEE registration holder for the address block; not necessarily the device manufacturer.");
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "CAPTURED", OBS_TIME, 150, TRUE, SORT_TIMESTAMP);
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "POSITION", OBS_POSITION, 170, FALSE, 0);
 
@@ -1907,10 +2032,13 @@ static GtkWidget *build_observation_page(App *app) {
     g_signal_connect(selection, "changed", G_CALLBACK(on_obs_selection_changed), app);
 
     gtk_container_add(GTK_CONTAINER(scrolled), app->tree_obs);
-    return scrolled;
+    gtk_box_pack_start(GTK_BOX(page), table_toolbar(GTK_TREE_VIEW(app->tree_obs)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), scrolled, TRUE, TRUE, 0);
+    return page;
 }
 
 static GtkWidget *build_group_page(App *app, gboolean by_bssid) {
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled),
                                    GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
@@ -1925,12 +2053,14 @@ static GtkWidget *build_group_page(App *app, gboolean by_bssid) {
     add_column(app, GTK_TREE_VIEW(view), "OCCURRENCES", AGG_COUNT, 100, FALSE, 0);
     add_column(app, GTK_TREE_VIEW(view), "STRONGEST", AGG_STRONGEST, 110, FALSE, 0);
     add_column(app, GTK_TREE_VIEW(view), "CHANNEL COVERAGE", AGG_CHANNELS, 190, FALSE, 0);
-    add_column(app, GTK_TREE_VIEW(view), by_bssid ? "VENDOR" : "SIGNATURE", AGG_EXTRA, 180, FALSE, 0);
+    add_column(app, GTK_TREE_VIEW(view), by_bssid ? "OUI REGISTRANT" : "SIGNATURE", AGG_EXTRA, 180, FALSE, 0);
     g_signal_connect(view, "row-activated", G_CALLBACK(on_group_activated), app);
     if (by_bssid) app->tree_bssid = view;
     else app->tree_ssid = view;
     gtk_container_add(GTK_CONTAINER(scrolled), view);
-    return scrolled;
+    gtk_box_pack_start(GTK_BOX(page), table_toolbar(GTK_TREE_VIEW(view)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), scrolled, TRUE, TRUE, 0);
+    return page;
 }
 
 static GtkWidget *build_network_page(App *app) {
@@ -1939,7 +2069,7 @@ static GtkWidget *build_network_page(App *app) {
     GtkWidget *ov = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     add_class(ov, "db-bar");
     gtk_container_set_border_width(GTK_CONTAINER(ov), 8);
-    const gchar *titles[4] = { "Networks", "Observations", "Vendors", "With GPS" };
+    const gchar *titles[4] = { "Networks", "Observations", "OUI registrants", "With GPS" };
     for (guint i = 0; i < 4; i++) {
         GtkWidget *cell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_box_pack_start(GTK_BOX(cell), label_new(titles[i], "stat-label", 0), FALSE, FALSE, 0);
@@ -2001,12 +2131,14 @@ static GtkWidget *build_network_page(App *app) {
             { "BSSID", NET_BSSID, 145 }, { "SSID", NET_SSID, 160 }, { "OBS", NET_OBS, 60 },
             { "SIGNAL RANGE", NET_RANGE, 190 }, { "CHANNELS", NET_CHANNELS, 150 },
             { "SECURITY TAGS", NET_TAGS, 220 }, { "FIRST SEEN", NET_FIRST, 150 },
-            { "VENDOR", NET_VENDOR, 170 }, { "FIRST POS", NET_FIRST_POS, 150 },
+            { "OUI REGISTRANT", NET_VENDOR, 170 }, { "FIRST POS", NET_FIRST_POS, 150 },
             { "LAST POS", NET_LAST_POS, 150 },
         };
         for (guint i = 0; i < G_N_ELEMENTS(ncols); i++) {
             GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
                 ncols[i].title, gtk_cell_renderer_text_new(), "text", ncols[i].col, NULL);
+            g_object_set_data(G_OBJECT(col), "copy-model-column",
+                              GINT_TO_POINTER(ncols[i].col + 1));
             gtk_tree_view_column_set_resizable(col, TRUE);
             gtk_tree_view_column_set_min_width(col, ncols[i].width);
             gtk_tree_view_column_set_sort_column_id(col, ncols[i].col);
@@ -2014,6 +2146,8 @@ static GtkWidget *build_network_page(App *app) {
         }
     }
     gtk_container_add(GTK_CONTAINER(scrolled), app->tree_network);
+    gtk_box_pack_end(GTK_BOX(bar), table_copy_button(GTK_TREE_VIEW(app->tree_network)),
+                     FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), scrolled, TRUE, TRUE, 0);
     return box;
 }
