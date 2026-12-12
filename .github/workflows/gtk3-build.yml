@@ -3,6 +3,7 @@ name: GTK3 build and snapshots
 on:
   push:
     branches:
+      - feature/locations
       - ui/native-gtk3-layout
   workflow_dispatch:
 
