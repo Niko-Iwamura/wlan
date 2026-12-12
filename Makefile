@@ -20,7 +20,7 @@ SRCS  = src/main.c src/model.c src/db.c
 HDRS  = src/model.h src/db.h src/oui_table.h
 TEST_LOG_DIR ?= ../wlan/logs
 
-.PHONY: all test clean
+.PHONY: all test test-db clean
 
 all: $(BIN)
 
@@ -38,6 +38,10 @@ $(DBTEST): tests/db_test.c src/model.c src/db.c $(HDRS)
 test: $(TEST) $(DBTEST)
 	./$(TEST) $(TEST_LOG_DIR)
 	./$(DBTEST) $(TEST_LOG_DIR)
+
+# Deterministic SQLite tests; no external capture logs required.
+test-db: $(DBTEST)
+	./$(DBTEST)
 
 clean:
 	rm -f $(BIN) $(TEST) $(DBTEST)
