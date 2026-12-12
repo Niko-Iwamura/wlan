@@ -2,9 +2,10 @@
  * Wi-Fi Report Atlas — persistent SQLite network database.
  *
  * Every imported capture is merged into a single SQLite file (default
- * ~/.local/share/wifi-report-atlas/networks.db), one row per BSSID ever seen:
- * security tags, channels, frequencies, signal range, first/last seen and the
- * sources that contributed. The file can be exported anywhere and inspected
+ * ~/.local/share/wifi-report-atlas/networks.db), one row per BSSID/SSID pair.
+ * Observation identities are kept in a ledger so re-importing the same scan
+ * does not increment counts. Tags, channels, frequencies and sources are sets.
+ * The file can be exported anywhere and inspected
  * with the sqlite3 CLI.
  */
 #ifndef WIFI_ATLAS_DB_H
