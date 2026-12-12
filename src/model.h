@@ -1,0 +1,219 @@
+/*
+ * Wi-Fi Report Atlas — native GTK3 analyzer for Sensor Logger captures.
+ * Data model, normalization, parsing, aggregation, comparison and export.
+ */
+#ifndef WIFI_ATLAS_MODEL_H
+#define WIFI_ATLAS_MODEL_H
+
+#include <glib.h>
+#include <json-glib/json-glib.h>
+
+#define WIFI_ATLAS_FORMAT "wifi-report-atlas/v1"
+
+typedef struct {
+    gchar *id;
+    gchar *ssid;
+    gchar *bssid;
+    gchar *oui;
+    gchar *vendor;
+    gchar *capabilities;
+    GPtrArray *tags;          /* gchar* */
+    gboolean has_frequency;
+    gdouble frequency;        /* MHz */
+    gboolean has_channel;
+    gdouble channel;
+    gchar *band;
+    gboolean has_level;
+    gdouble level;            /* dBm */
+    gchar *time_raw;
+    gint64 timestamp_ms;      /* 0 when unknown */
+    gchar *source_file;
+    guint row_index;
+    GPtrArray *annotation_ids; /* gchar* */
+} WifiRecord;
+
+typedef struct {
+    gchar *id;
+    gchar *text;
+    gchar *time_raw;
+    gint64 timestamp_ms;
+    gchar *source_file;
+    GPtrArray *record_ids;    /* gchar* */
+    gboolean explicit_records; /* rows were chosen by id (export / manual note): never re-attach by time */
+} Annotation;
+
+typedef struct {
+    gchar *bssid;
+    gchar *ssid;
+    gchar *oui;
+    gchar *vendor;
+    gint64 first_seen;
+    gint64 last_seen;
+    guint obs_count;
+    guint level_samples;      /* observations that carried a signal level */
+    gboolean has_level;
+    gdouble min_level;
+    gdouble max_level;
+    gdouble sum_level;
+    GArray *channels;         /* gint */
+    GArray *frequencies;      /* gint */
+    GPtrArray *tags;          /* gchar* */
+    GPtrArray *sources;       /* gchar* */
+} NetworkEntry;
+
+typedef struct {
+    GPtrArray *records;       /* WifiRecord* */
+    GPtrArray *annotations;   /* Annotation* */
+    GPtrArray *metadata;      /* JsonNode* */
+    GHashTable *networks;     /* bssid -> NetworkEntry* */
+    GPtrArray *sources;       /* gchar* */
+    GPtrArray *warnings;      /* gchar* */
+    guint manual_annotation_counter;
+    GHashTable *record_keys;   /* import-time dedupe set: time|bssid|freq|level|ssid */
+    guint duplicate_records;   /* identical observations skipped (e.g. JSON + ZIP of one session) */
+} Dataset;
+
+typedef struct {
+    guint records;
+    guint annotations;
+    guint metadata;
+} ParseCounts;
+
+typedef struct {
+    gchar *file_a;
+    gchar *file_b;
+    guint window_seconds;
+    GPtrArray *common_bssids;    /* gchar* */
+    gdouble jaccard;
+    GPtrArray *strong_matches;   /* StrongMatch* */
+    GPtrArray *rare_matches;     /* gchar* */
+    GPtrArray *annotation_overlap; /* AnnotationOverlap* */
+    const gchar *verdict;
+    gchar *summary;
+} CompareResult;
+
+typedef struct {
+    gchar *bssid;
+    gdouble level_a;
+    gdouble level_b;
+} StrongMatch;
+
+typedef struct {
+    gchar *text_a;
+    gchar *text_b;
+    gint64 delta_seconds;
+} AnnotationOverlap;
+
+typedef struct {
+    gchar *key;
+    guint count;
+    gboolean has_strongest;
+    gdouble strongest;
+    GArray *channels;         /* gint */
+    gchar *vendor;            /* NULL for SSID groups */
+    guint distinct_channels;
+} Aggregate;
+
+/* ---------- dataset lifecycle ---------- */
+Dataset *dataset_new(void);
+void dataset_free(Dataset *ds);
+void dataset_clear(Dataset *ds);
+/* View of records [from_index..end) owned by @ds (records are shared, not
+ * copied). Used to feed only the freshly imported rows into the SQLite DB. */
+Dataset *dataset_slice_new(Dataset *ds, guint from_index);
+
+/* ---------- parsing / import ---------- */
+gboolean dataset_import_text(Dataset *ds, const gchar *text, gssize length,
+                             const gchar *source, GError **error);
+gboolean dataset_import_file(Dataset *ds, const gchar *path, GError **error);
+gboolean dataset_import_zip_memory(Dataset *ds, const gchar *data, gsize length,
+                                   const gchar *source, GError **error);
+/* Reads ONLY the annotations of a file (JSON / CSV / ZIP / TAR) into @ds and
+ * attaches them to matching observations (±2 min). Notes already present
+ * (same time + text) are skipped, so the same note exported as JSON and as
+ * ZIP is stored once. *added = number of new notes. */
+gboolean dataset_import_annotations_file(Dataset *ds, const gchar *path,
+                                         guint *added, GError **error);
+/* Scans every .json/.csv/.zip/.tar(.gz) in @dir for annotations. @scanned
+ * (optional set of paths) makes repeated scans skip files already read.
+ * Returns the number of new notes. */
+guint dataset_import_annotations_dir(Dataset *ds, const gchar *dir,
+                                     GHashTable *scanned, guint *files_scanned);
+/* libarchive container import used for both ZIP and TAR Sensor Logger exports */
+gboolean dataset_import_archive_memory(Dataset *ds, const gchar *data, gsize length,
+                                       const gchar *source, GError **error);
+
+/* ---------- normalization helpers (exposed for tests) ---------- */
+gdouble derive_channel(gdouble frequency);
+const gchar *derive_band(gdouble frequency, gboolean has_frequency);
+GPtrArray *extract_security_tags(const gchar *capabilities);
+gchar *resolve_oui(const gchar *bssid);
+gchar *resolve_vendor(const gchar *bssid);
+gint64 parse_timestamp_ms(const gchar *raw);
+gchar *format_timestamp(gint64 timestamp_ms, const gchar *fallback);
+
+/* ---------- aggregation ---------- */
+void dataset_build_networks(Dataset *ds);
+GPtrArray *dataset_aggregate(Dataset *ds, gboolean by_bssid);
+NetworkEntry **dataset_networks_sorted(Dataset *ds, guint *count);
+void network_entries_free(NetworkEntry **entries);
+
+/* ---------- stats ---------- */
+typedef struct {
+    guint observations;
+    guint ssids;
+    guint bssids;
+    guint channels;
+    guint annotated;
+    guint vendors;
+    guint annotations;
+    guint sources;
+} DatasetStats;
+DatasetStats dataset_stats(Dataset *ds);
+GPtrArray *dataset_tag_counts(Dataset *ds); /* TagCount*, count = observations */
+GPtrArray *dataset_tag_counts_networks(Dataset *ds); /* TagCount*, count = networks carrying tag */
+GPtrArray *dataset_combo_counts(Dataset *ds); /* TagCount*, tag = "A + B + …" combo, count = networks */
+typedef struct { gchar *tag; guint count; gdouble pct; } TagCount;
+void tag_count_free(gpointer p);
+/* canonical "A + B + C" text built from a sorted tag array */
+gchar *security_combo_text(GPtrArray *tags);
+
+/* ---------- comparison ---------- */
+CompareResult *compare_captures(Dataset *ds, const gchar *file_a, const gchar *file_b,
+                                guint window_seconds);
+void compare_result_free(CompareResult *result);
+
+/* ---------- export ---------- */
+gchar *dataset_export_json(Dataset *ds, GPtrArray *filtered_records);
+gchar *dataset_export_csv(Dataset *ds, GPtrArray *filtered_records);
+gboolean dataset_write_export(Dataset *ds, GPtrArray *filtered_records,
+                              const gchar *path, gboolean csv, GError **error);
+
+/* ---------- sample ---------- */
+const gchar *dataset_sample_json(void);
+
+/* ---------- record helpers ---------- */
+WifiRecord *record_new(void);
+void record_free(gpointer p);
+Annotation *annotation_new(void);
+void annotation_free(gpointer p);
+void network_entry_free(gpointer p);
+gboolean record_has_annotation(WifiRecord *r);
+gchar *record_annotation_text(Dataset *ds, WifiRecord *r);
+void dataset_attach_annotation(Dataset *ds, Annotation *ann, WifiRecord *rec);
+void dataset_sort_records(GPtrArray *records, gint sort_key, gboolean ascending);
+
+/* sort keys */
+enum {
+    SORT_SSID = 0,
+    SORT_BSSID,
+    SORT_TAGS,
+    SORT_CHANNEL,
+    SORT_FREQUENCY,
+    SORT_LEVEL,
+    SORT_TIMESTAMP,
+    SORT_VENDOR,
+    SORT_COUNT
+};
+
+#endif

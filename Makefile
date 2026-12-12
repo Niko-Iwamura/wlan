@@ -1,0 +1,43 @@
+# Wi-Fi Report Atlas — native GTK3 WLAN log analyzer
+#
+# Build:  make                 (produces ./wifi-report-atlas)
+# Test:   make test            (model + db tests, needs TEST_LOG_DIR with real logs)
+# Clean:  make clean
+#
+# Override the log dir used by the tests:
+#   make test TEST_LOG_DIR=/path/to/logs
+
+CC      ?= gcc
+CFLAGS  ?= -O2 -Wall -Wextra -Wno-deprecated-declarations
+PKGS     = gtk+-3.0 json-glib-1.0 libarchive sqlite3
+CFLAGS  += $(shell pkg-config --cflags $(PKGS))
+LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
+
+BIN   = wifi-report-atlas
+TEST  = model_test
+DBTEST = db_test
+SRCS  = src/main.c src/model.c src/db.c
+HDRS  = src/model.h src/db.h
+TEST_LOG_DIR ?= ../wlan/logs
+
+.PHONY: all test clean
+
+all: $(BIN)
+
+$(BIN): $(SRCS) $(HDRS)
+	$(CC) $(CFLAGS) -Isrc -o $@ $(SRCS) $(LDLIBS)
+
+$(TEST): tests/model_test.c src/model.c $(HDRS)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/model_test.c src/model.c \
+	  $(shell pkg-config --libs json-glib-1.0 libarchive) -lm
+
+$(DBTEST): tests/db_test.c src/model.c src/db.c $(HDRS)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/db_test.c src/model.c src/db.c \
+	  $(shell pkg-config --libs json-glib-1.0 libarchive sqlite3) -lm
+
+test: $(TEST) $(DBTEST)
+	./$(TEST) $(TEST_LOG_DIR)
+	./$(DBTEST) $(TEST_LOG_DIR)
+
+clean:
+	rm -f $(BIN) $(TEST) $(DBTEST)

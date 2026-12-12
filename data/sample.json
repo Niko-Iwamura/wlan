@@ -1,0 +1,12 @@
+[
+  {"sensor":"Metadata","version":"3","device name":"2201116SG","recording epoch time":"1797058395678","recording time":"2026-12-12_06-53-15","recording timezone":"Asia/Novosibirsk","platform":"android","appVersion":"1.71","device id":"53c2c924-cb1e-4caf-aab9-082ae1b85012","sensors":"WiFi|Annotation","sampleRateMs":"40000|","standardisation":"false","platform version":"33"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-69","frequency":"2422","capabilities":"[WPA2-PSK-TKIP+CCMP][RSN-PSK-TKIP+CCMP][ESS][WPS]","BSSID":"cc:32:e5:2b:6c:1f","SSID":"TP-Link_6C1F"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-82","frequency":"5300","capabilities":"[WPA-PSK-TKIP+CCMP][WPA2-PSK-TKIP+CCMP][RSN-PSK-TKIP+CCMP][ESS][WPS]","BSSID":"54:c2:50:77:30:6a","SSID":"RT-5GPON-3068"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-33","frequency":"2437","capabilities":"[WPA2-PSK-CCMP][RSN-PSK+SAE-CCMP][ESS][WPS]","BSSID":"44:df:65:dc:55:52","SSID":"Xiaomi_004C"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-76","frequency":"2412","capabilities":"[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]","BSSID":"74:9d:79:bd:6f:e2","SSID":"RT-GPON-6FE2"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-88","frequency":"5180","capabilities":"[WPA2-PSK-TKIP+CCMP][RSN-PSK-TKIP+CCMP][ESS]","BSSID":"cc:32:e5:bb:59:e1","SSID":"TP-Link_59DF_5G"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-58","frequency":"2462","capabilities":"[WPA2-PSK-CCMP][RSN-PSK+SAE-CCMP][ESS][MFPC]","BSSID":"44:df:65:dc:55:51","SSID":"Xiaomi_004C"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-64","frequency":"2462","capabilities":"[WPA3-SAE-CCMP][RSN-SAE-CCMP][ESS][MFPC]","BSSID":"a4:2b:8c:3a:11:09","SSID":"Lab-6E"},
+  {"sensor":"WiFi","time":"1797058395678000000","seconds_elapsed":"0.000","level":"-91","frequency":"5745","capabilities":"[ESS]","BSSID":"18:3a:2d:91:20:44","SSID":"guest-open"},
+  {"sensor":"Annotation","time":"1797058395678000000","seconds_elapsed":"0.000","annotation":"North entrance — strong cluster"}
+]

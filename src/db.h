@@ -1,0 +1,57 @@
+/*
+ * Wi-Fi Report Atlas — persistent SQLite network database.
+ *
+ * Every imported capture is merged into a single SQLite file (default
+ * ~/.local/share/wifi-report-atlas/networks.db), one row per BSSID ever seen:
+ * security tags, channels, frequencies, signal range, first/last seen and the
+ * sources that contributed. The file can be exported anywhere and inspected
+ * with the sqlite3 CLI.
+ */
+#ifndef WIFI_ATLAS_DB_H
+#define WIFI_ATLAS_DB_H
+
+#include "model.h"
+
+typedef struct {
+    gchar *bssid;
+    gchar *ssid;
+    gchar *oui;
+    gchar *vendor;
+    gchar *security_tags;    /* "A + B + C" */
+    gchar *channels;         /* "1 6 11" */
+    gchar *frequencies;      /* "2412 2437 5745" */
+    gchar *sources;          /* "file.json | other.zip" */
+    guint obs_count;
+    gboolean has_signal;
+    gdouble signal_min;
+    gdouble signal_max;
+    gdouble signal_avg;
+    gdouble signal_sum;      /* internal, for merging */
+    guint signal_samples;    /* internal, for merging */
+    gboolean has_seen;
+    gint64 first_seen;       /* epoch ms */
+    gint64 last_seen;        /* epoch ms */
+    gchar *first_seen_text;
+    gchar *last_seen_text;
+} DbNetwork;
+
+void db_network_free(gpointer p);
+
+/* Merge every network of @ds into the database at @path (creates the file and
+ * schema on first use). Merging is additive: obs counts add up, first/last
+ * seen widen, channels/tags/sources union. Returns FALSE with *error set on
+ * failure (caller frees with g_free). */
+gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error);
+
+/* All rows ordered by obs_count desc. Caller frees the array (elements via
+ * db_network_free). */
+GPtrArray *wifi_db_load_networks(const gchar *path, guint *count, gchar **error);
+
+/* Quick stats for the info bar. @networks/@updated_at may be NULL. */
+gboolean wifi_db_stats(const gchar *path, guint *networks, gchar **updated_at,
+                       gchar **error);
+
+/* Consistent copy of the live database (sqlite3 backup API). */
+gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error);
+
+#endif

@@ -1,0 +1,14 @@
+# build artifacts / binaries
+wifi-report-atlas*
+*.o
+*.so
+*.exe
+
+# archives & capture dumps
+*.tar
+*.tar.gz
+*.zip
+Logs/
+
+# editor backups
+*.orig

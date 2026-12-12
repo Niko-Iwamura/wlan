@@ -1,0 +1,125 @@
+# Wi-Fi Report Atlas — GTK3 C edition
+
+A local-first, single-binary WLAN log analyzer for Sensor Logger Wi-Fi captures,
+written in plain C11 + GTK3 + JSON-GLib + libarchive + SQLite. No web view, no
+server, no browser: this is the native Linux desktop tool.
+
+## What it does
+
+Point it at the exports produced by the Sensor Logger Android app — bare JSON
+arrays, CSV, ZIP bundles (`WiFi.csv` / `Metadata.csv` / `Annotation.csv`) or the
+TAR bundles the app produces (a tar of JSON+ZIP pairs, e.g. `2026-12-1.tar`) —
+and it normalizes every scan into a workable evidence table.
+
+### Import
+
+- **JSON arrays**, **flat CSV**, **ZIP bundles** and **TAR bundles**
+  (`.tar`, `.tar.gz`, `.tgz`) — multi-select, drag and drop onto the window,
+  or pass files on the command line. `Ctrl+O` opens the chooser.
+- Annotation rows (`sensor:"Annotation"` or `Annotation.csv`) and Metadata rows
+  are recognized and kept. Attachment is independent of member order inside a
+  bundle: a final pass attaches annotations to every observation within a
+  ±2 minute window even when `Annotation.csv` is stored before `WiFi.csv`.
+- **Filters** — free text, security tag (the *All tags* dropdown is repopulated
+  after every import and keeps your selection), band, channel, annotation state.
+- **Derived fields** — channel from frequency, band (2.4/5/6 GHz), security tags
+  extracted from the capabilities string, OUI prefix and vendor from a bundled
+  offline map (unknown OUIs stay explicitly labeled).
+
+### Analysis
+
+- **Observation stream** — sortable by SSID, BSSID, security tags, channel,
+  frequency, signal, vendor and capture time. With *Annotation breakers in
+  stream* ticked, imported notes appear as highlighted separator rows while the
+  stream is sorted by capture time.
+- **Security ranking** — two dedicated panels:
+  - *Security tags · single*: most common → rarest tags, ranked by how many
+    networks carry the tag (plus raw observation counts) with a RAREST section;
+  - *Security combos · per network*: the exact tag set a network broadcasts
+    (`CCMP + ESS + PSK + RSN + WPA2` …), ranked the same way, so you can see
+    which full security profiles dominate the air and which are exotic.
+- **Stat cards** — observations, unique SSIDs, channels, annotated, OUI coverage.
+- **SSID groups** and **BSSID / OUI groups** with occurrence counts, strongest
+  signal and channel coverage; double-click a group to filter the stream.
+- **Device / route compare** — pick two imported captures and run the
+  co-location check (BSSID Jaccard, strong-signal matches ≤ -65 dBm within
+  90 s, rare APs, annotation timing). Verdict: strong / possible / weak / none.
+
+### Network database (SQLite stack)
+
+Every import is merged into a persistent SQLite database — one row per BSSID
+ever seen, across all files and sessions:
+
+```
+~/.local/share/wifi-report-atlas/networks.db     (override with $WIFI_ATLAS_DB)
+```
+
+Columns: `bssid, ssid, oui, vendor, security_tags` (`"A + B + C"` combo),
+`channels, frequencies` (sorted lists), `sources`, `obs_count`, `signal_min`,
+`signal_max`, `signal_avg` (with `signal_sum` / `signal_samples` for correct
+merging), `first_seen` / `last_seen` (epoch ms) plus rendered
+`first_seen_text` / `last_seen_text`. A `meta` table stamps the schema version
+and update time.
+
+- Merging is additive: observation counts add up, first/last seen widen,
+  channels/tags/sources union. Each import action contributes exactly the rows
+  that came from that file — importing the same file again in a later session
+  adds its observations again (the DB is a log of everything you fed it).
+- The **Network DB** tab has a *Show persistent DB* switch that loads the table
+  straight from SQLite (everything ever imported, not just this session) and an
+  info bar with the live row count.
+- **Export DB** writes a consistent copy anywhere (sqlite3 backup API) — open
+  it with the CLI: `sqlite3 wifi-atlas-2026-12-12.db "select ssid, obs_count,
+  security_tags from networks order by obs_count desc limit 20"`.
+
+### Export
+
+- **Export JSON** (`wifi-report-atlas/v1`) or **Export CSV** of the active
+  (filtered) view with derived fields and annotations preserved.
+
+## Building
+
+```sh
+sudo apt install gcc pkg-config libgtk-3-dev libjson-glib-dev \
+                 libarchive-dev libsqlite3-dev
+make
+./wifi-report-atlas            # or: ./wifi-report-atlas capture1.json capture2.zip
+make test TEST_LOG_DIR=../wlan/logs     # model + db test suite (needs the real logs)
+```
+
+Runtime deps are the shared libraries above; `sqlite3` (any 3.x) is only needed
+if you want to poke at exported databases from the shell.
+
+## Extras
+
+- `--snapshot out.png` (or `$WIFI_ATLAS_SNAPSHOT`) renders the window for 1.8 s
+  and writes a PNG — used for the screenshots in `screenshots/`.
+- `$WIFI_ATLAS_START_PAGE` selects the initial tab (0 Observations, 1 SSID
+  groups, 2 BSSID, 3 Network DB, 4 Compare).
+- A bundled sample dataset loads on first start so the UI is never empty.
+
+## Fixes in this revision
+
+- *All tags* was empty after import — the dropdown is now repopulated on every
+  rebuild and preserves the active selection.
+- Background transparency — the toplevel window uses an opaque background;
+  panels no longer let the desktop bleed through on composited sessions.
+- Redundant window controls — the header bar is installed via
+  `gtk_window_set_titlebar()`, so window buttons are drawn exactly once (the
+  header bar's own close button; the WM title bar is suppressed instead of
+  duplicated).
+- Oversized window — wrapped labels inside the ranking grids inflated the
+  height-for-width minimum (~120 px per row); wrapping is now applied only
+  where it is actually needed, and the window keeps its default height.
+- Annotation attachment no longer depends on archive member order.
+
+## Project layout
+
+```
+src/model.c|h   data model: import, normalization, aggregation, comparison, export
+src/db.c|h      persistent SQLite network database
+src/main.c      GTK3 UI
+tests/          model_test.c, db_test.c
+data/           sample.json used by the tests
+screenshots/    rendered by `--snapshot`
+```
