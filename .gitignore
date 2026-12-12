@@ -12,3 +12,6 @@ Logs/
 
 # editor backups
 *.orig
+
+# local capture data & derived outputs (BSSIDs + GPS traces - keep private)
+wifiatlas/
