@@ -1767,7 +1767,7 @@ static GtkTreeViewColumn *add_column(App *app, GtkTreeView *view, const gchar *t
 
 static void append_tsv_field(GString *out, const gchar *text) {
     for (const gchar *p = text ? text : ""; *p; p++) {
-        if (*p == '\\t' || *p == '\\n' || *p == '\\r')
+        if (*p == '\t' || *p == '\n' || *p == '\r')
             g_string_append_c(out, ' ');
         else
             g_string_append_c(out, *p);
@@ -1796,13 +1796,13 @@ static gchar *tree_value_to_string(GtkTreeModel *model, GtkTreeIter *iter, gint 
 static void append_tree_row_tsv(GString *out, GtkTreeModel *model, GtkTreeIter *iter,
                                 GPtrArray *columns) {
     for (guint i = 0; i < columns->len; i++) {
-        if (i) g_string_append_c(out, '\\t');
+        if (i) g_string_append_c(out, '\t');
         gint model_column = GPOINTER_TO_INT(g_ptr_array_index(columns, i)) - 1;
         gchar *value = tree_value_to_string(model, iter, model_column);
         append_tsv_field(out, value);
         g_free(value);
     }
-    g_string_append_c(out, '\\n');
+    g_string_append_c(out, '\n');
 }
 
 static void on_copy_table_clicked(GtkButton *button, gpointer data) {
@@ -1819,7 +1819,7 @@ static void on_copy_table_clicked(GtkButton *button, gpointer data) {
         GtkTreeViewColumn *column = GTK_TREE_VIEW_COLUMN(l->data);
         gpointer encoded = g_object_get_data(G_OBJECT(column), "copy-model-column");
         if (!gtk_tree_view_column_get_visible(column) || !encoded) continue;
-        if (columns->len) g_string_append_c(text, '\\t');
+        if (columns->len) g_string_append_c(text, '\t');
         append_tsv_field(text, gtk_tree_view_column_get_title(column));
         g_ptr_array_add(columns, encoded);
     }
@@ -1830,19 +1830,17 @@ static void on_copy_table_clicked(GtkButton *button, gpointer data) {
         g_ptr_array_free(columns, TRUE);
         return;
     }
-    g_string_append_c(text, '\\n');
+    g_string_append_c(text, '\n');
 
     GtkTreeSelection *selection = gtk_tree_view_get_selection(view);
     GtkTreeModel *selected_model = NULL;
     GList *selected_rows = gtk_tree_selection_get_selected_rows(selection, &selected_model);
-    guint copied = 0;
 
     if (selected_rows && selected_model == model) {
         for (GList *l = selected_rows; l; l = l->next) {
             GtkTreeIter iter;
             if (gtk_tree_model_get_iter(model, &iter, (GtkTreePath *)l->data)) {
                 append_tree_row_tsv(text, model, &iter, columns);
-                copied++;
             }
         }
     } else {
@@ -1850,7 +1848,6 @@ static void on_copy_table_clicked(GtkButton *button, gpointer data) {
         gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
         while (valid) {
             append_tree_row_tsv(text, model, &iter, columns);
-            copied++;
             valid = gtk_tree_model_iter_next(model, &iter);
         }
     }
