@@ -47,8 +47,9 @@ and it normalizes every scan into a workable evidence table.
 
 ### Network database (SQLite stack)
 
-Every import is merged into a persistent SQLite database — one row per BSSID
-ever seen, across all files and sessions:
+Every import is merged into a persistent SQLite database — one row per
+BSSID/SSID pair, across all files and sessions. A separate observation ledger
+records each unique scan identity so re-imports do not inflate counts:
 
 ```
 ~/.local/share/wifi-report-atlas/networks.db     (override with $WIFI_ATLAS_DB)
@@ -61,10 +62,14 @@ merging), `first_seen` / `last_seen` (epoch ms) plus rendered
 `first_seen_text` / `last_seen_text`. A `meta` table stamps the schema version
 and update time.
 
-- Merging is additive: observation counts add up, first/last seen widen,
-  channels/tags/sources union. Each import action contributes exactly the rows
-  that came from that file — importing the same file again in a later session
-  adds its observations again (the DB is a log of everything you fed it).
+- Merging is idempotent: a scan is keyed by BSSID, SSID, timestamp,
+  frequency and signal level. Importing the same JSON/ZIP/TAR capture again,
+  including in a later application session or under a different export filename,
+  adds zero observations. Only previously unseen scans increment counts.
+- Channels, frequencies, security tags and source names are maintained as
+  sorted unique sets, not append-only lists. Existing databases containing
+  repeated list entries are normalized in place on first open; observation
+  rows and network counts are preserved.
 - The **Network DB** tab has a *Show persistent DB* switch that loads the table
   straight from SQLite (everything ever imported, not just this session) and an
   info bar with the live row count.
