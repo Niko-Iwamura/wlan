@@ -1207,7 +1207,8 @@ static void db_render_ranked_tags(GtkWidget *grid, GtkWidget *footer,
         guint row = 0;
         for (guint i = 0; i < common; i++, row++) {
             TagCount *tc = g_ptr_array_index(ranked, i);
-            gchar *count_text = g_strdup_printf("%u networks", tc->count);
+            gchar *count_text = g_strdup_printf("%u network%s", tc->count,
+                                                   tc->count == 1 ? "" : "s");
             attach_rank_row(grid, row, i + 1, tc->tag,
                             aggregate_profiles ? "combo-chip" : "tag-chip",
                             tc->pct, count_text, NULL);
@@ -1217,7 +1218,8 @@ static void db_render_ranked_tags(GtkWidget *grid, GtkWidget *footer,
             attach_rarest_head(grid, row++);
             for (guint k = 0; k < rarest; k++, row++) {
                 TagCount *tc = g_ptr_array_index(ranked, n - 1 - k);
-                gchar *count_text = g_strdup_printf("%u networks", tc->count);
+                gchar *count_text = g_strdup_printf("%u network%s", tc->count,
+                                                   tc->count == 1 ? "" : "s");
                 attach_rank_row(grid, row, n - k, tc->tag,
                                 aggregate_profiles ? "combo-chip-rare" : "tag-chip-rare",
                                 tc->pct, count_text, NULL);
