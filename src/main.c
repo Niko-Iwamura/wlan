@@ -114,8 +114,6 @@ typedef struct {
     GtkWidget *notes_list;
     GtkWidget *notes_hint;
 
-    GtkWidget *compare_a;
-    GtkWidget *compare_b;
     GtkWidget *compare_output;
 
     WifiRecord *selected;
@@ -1270,62 +1268,6 @@ static void update_inspector(App *app) {
 /* compare view                                                        */
 /* ------------------------------------------------------------------ */
 
-static void rebuild_compare_sources(App *app) {
-    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app->compare_a));
-    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app->compare_b));
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->compare_a), "— select —");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->compare_b), "— select —");
-    for (guint i = 0; i < app->ds->sources->len; i++) {
-        const gchar *source = g_ptr_array_index(app->ds->sources, i);
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->compare_a), source);
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->compare_b), source);
-    }
-    gtk_combo_box_set_active(GTK_COMBO_BOX(app->compare_a), 0);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(app->compare_b), 0);
-}
-
-
-
-static void run_compare(App *app) {
-    gchar *a = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->compare_a));
-    gchar *b = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->compare_b));
-    if (!a || !b || g_str_has_prefix(a, "—") || g_str_has_prefix(b, "—") ||
-        g_strcmp0(a, b) == 0) {
-        set_status(app, "Pick two different source files to compare.");
-        g_free(a);
-        g_free(b);
-        return;
-    }
-    CompareResult *result = compare_captures(app->ds, a, b, 90);
-    GString *out = g_string_new("");
-    g_string_append_printf(out, "%s — %s\n\n", result->verdict, result->summary);
-    g_string_append_printf(out, "Jaccard %.3f · %u shared BSSIDs · %u strong matches · %u rare APs\n",
-                           result->jaccard, result->common_bssids->len,
-                           result->strong_matches->len, result->rare_matches->len);
-    if (result->annotation_overlap->len) {
-        g_string_append(out, "\nAnnotation proximity\n");
-        for (guint i = 0; i < MIN(result->annotation_overlap->len, 8); i++) {
-            AnnotationOverlap *ov = g_ptr_array_index(result->annotation_overlap, i);
-            g_string_append_printf(out, "  %s  ↔  %s  (%" G_GINT64_FORMAT "s)\n",
-                                   ov->text_a, ov->text_b, ov->delta_seconds);
-        }
-    }
-    if (result->strong_matches->len) {
-        g_string_append(out, "\nStrong-signal matches (≤ -65 dBm within 90 s)\n");
-        for (guint i = 0; i < MIN(result->strong_matches->len, 12); i++) {
-            StrongMatch *m = g_ptr_array_index(result->strong_matches, i);
-            g_string_append_printf(out, "  %s   %g / %g dBm\n", m->bssid, m->level_a, m->level_b);
-        }
-    }
-    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(app->compare_output));
-    gtk_text_buffer_set_text(buffer, out->str, -1);
-    g_string_free(out, TRUE);
-    set_status(app, "Comparison complete: %s", result->verdict);
-    compare_result_free(result);
-    g_free(a);
-    g_free(b);
-}
-
 /* ------------------------------------------------------------------ */
 /* view switching / full rebuild                                       */
 /* ------------------------------------------------------------------ */
@@ -1340,7 +1282,6 @@ static void app_set_view(App *app, gint view) {
         app->selected = NULL;
         update_inspector(app);
     }
-    if (view == VIEW_COMPARE) rebuild_compare_sources(app);
 }
 
 static void rebuild_all(App *app) {
@@ -1371,7 +1312,6 @@ static void rebuild_all(App *app) {
         set_visible(app->warning_label, FALSE);
     }
     rebuild_workspace_notes(app);
-    rebuild_compare_sources(app);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1770,8 +1710,7 @@ static void on_page_switch(GtkNotebook *notebook, GtkWidget *page, guint page_nu
             app->selected = NULL;
             update_inspector(app);
         }
-        if (app->view == VIEW_COMPARE) rebuild_compare_sources(app);
-    }
+        }
 }
 
 /* ------------------------------------------------------------------ */
