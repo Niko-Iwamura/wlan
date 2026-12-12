@@ -70,23 +70,39 @@ static gint cmp_strp(gconstpointer a, gconstpointer b) {
     return g_strcmp0(*(const gchar *const *)a, *(const gchar *const *)b);
 }
 
-/* union of a stored "sep"-separated list and a GPtrArray of strings,
- * sorted and re-joined */
+/* Merge a stored separated list with incoming values as a sorted set. */
 static gchar *db_merge_list(const gchar *stored, const gchar *sep,
                             GPtrArray *extra, GCompareFunc cmp) {
     GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
     if (stored && *stored) {
         gchar **parts = g_strsplit(stored, sep, -1);
         for (guint i = 0; parts[i]; i++) {
-            g_strstrip(parts[i]);
-            if (*parts[i]) g_ptr_array_add(items, g_strdup(parts[i]));
+            gchar *value = g_strdup(parts[i]);
+            g_strstrip(value);
+            if (*value && g_hash_table_add(seen, g_strdup(value)))
+                g_ptr_array_add(items, value);
+            else
+                g_free(value);
         }
         g_strfreev(parts);
     }
+
     if (extra) {
-        for (guint i = 0; i < extra->len; i++)
-            g_ptr_array_add(items, g_strdup(g_ptr_array_index(extra, i)));
+        for (guint i = 0; i < extra->len; i++) {
+            const gchar *item = g_ptr_array_index(extra, i);
+            if (!item) continue;
+            gchar *value = g_strdup(item);
+            g_strstrip(value);
+            if (*value && g_hash_table_add(seen, g_strdup(value)))
+                g_ptr_array_add(items, value);
+            else
+                g_free(value);
+        }
     }
+
+    g_hash_table_destroy(seen);
     if (items->len == 0) {
         g_ptr_array_free(items, TRUE);
         return g_strdup("");
@@ -101,8 +117,7 @@ static gchar *db_merge_list(const gchar *stored, const gchar *sep,
     return g_string_free(out, FALSE);
 }
 
-/* union of a stored space-separated int list and a GArray of gint,
- * sorted ascending and re-joined with spaces */
+/* Merge stored and incoming integer lists into a sorted set. */
 static gchar *db_union_numeric(const gchar *stored, GArray *extra) {
     GArray *nums = g_array_new(FALSE, FALSE, sizeof(gint));
     if (stored && *stored) {
@@ -126,12 +141,18 @@ static gchar *db_union_numeric(const gchar *stored, GArray *extra) {
         g_array_free(nums, TRUE);
         return g_strdup("");
     }
-    gint *base = (gint *)nums->data;
-    qsort(base, nums->len, sizeof(gint), cmp_intp);
+
+    qsort(nums->data, nums->len, sizeof(gint), cmp_intp);
     GString *out = g_string_new("");
+    gboolean have_previous = FALSE;
+    gint previous = 0;
     for (guint i = 0; i < nums->len; i++) {
+        gint value = g_array_index(nums, gint, i);
+        if (have_previous && value == previous) continue;
         if (out->len) g_string_append_c(out, ' ');
-        g_string_append_printf(out, "%d", g_array_index(nums, gint, i));
+        g_string_append_printf(out, "%d", value);
+        previous = value;
+        have_previous = TRUE;
     }
     g_array_free(nums, TRUE);
     return g_string_free(out, FALSE);
@@ -140,6 +161,8 @@ static gchar *db_union_numeric(const gchar *stored, GArray *extra) {
 /* ------------------------------------------------------------------ */
 /* schema / open                                                       */
 /* ------------------------------------------------------------------ */
+
+static gboolean db_normalize_network_lists(sqlite3 *db, gchar **error);
 
 static sqlite3 *db_open(const gchar *path, gchar **error) {
     sqlite3 *db = NULL;
@@ -184,6 +207,10 @@ static sqlite3 *db_open(const gchar *path, gchar **error) {
             return NULL;
         }
     }
+    if (!db_normalize_network_lists(db, error)) {
+        sqlite3_close(db);
+        return NULL;
+    }
     return db;
 }
 
@@ -201,6 +228,174 @@ static void db_put_meta(sqlite3 *db, const gchar *key, const gchar *value) {
 /* ------------------------------------------------------------------ */
 /* upsert                                                              */
 /* ------------------------------------------------------------------ */
+
+
+typedef struct {
+    gchar *bssid, *ssid, *tags, *channels, *frequencies, *sources;
+} DbListRow;
+
+static void db_list_row_free(gpointer data) {
+    DbListRow *row = data;
+    g_free(row->bssid);
+    g_free(row->ssid);
+    g_free(row->tags);
+    g_free(row->channels);
+    g_free(row->frequencies);
+    g_free(row->sources);
+    g_free(row);
+}
+
+/* One-time, in-place repair for v3 databases written before aggregate-list
+ * merging used set semantics. Observations and network counts are preserved. */
+static gboolean db_normalize_network_lists(sqlite3 *db, gchar **error) {
+    sqlite3_stmt *stmt = NULL;
+    gboolean done = FALSE;
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT value FROM meta WHERE key='list_dedupe_version'",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        db_set_error(error, "normalization marker: %s", sqlite3_errmsg(db));
+        return FALSE;
+    }
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const gchar *value = (const gchar *)sqlite3_column_text(stmt, 0);
+        done = g_strcmp0(value, "1") == 0;
+    }
+    sqlite3_finalize(stmt);
+    if (done) return TRUE;
+
+    gchar *errmsg = NULL;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &errmsg) != SQLITE_OK) {
+        db_set_error(error, "begin normalization: %s",
+                     errmsg ? errmsg : sqlite3_errmsg(db));
+        sqlite3_free(errmsg);
+        return FALSE;
+    }
+
+    /* Another process may have normalized the DB while this connection waited. */
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT value FROM meta WHERE key='list_dedupe_version'",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        db_set_error(error, "recheck normalization marker: %s", sqlite3_errmsg(db));
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const gchar *value = (const gchar *)sqlite3_column_text(stmt, 0);
+        done = g_strcmp0(value, "1") == 0;
+    }
+    sqlite3_finalize(stmt);
+    if (done) {
+        if (sqlite3_exec(db, "COMMIT", NULL, NULL, &errmsg) != SQLITE_OK) {
+            db_set_error(error, "commit normalization: %s",
+                         errmsg ? errmsg : sqlite3_errmsg(db));
+            sqlite3_free(errmsg);
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    GPtrArray *rows = g_ptr_array_new_with_free_func(db_list_row_free);
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT bssid, ssid, security_tags, channels, frequencies, sources FROM networks",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        db_set_error(error, "read aggregate lists: %s", sqlite3_errmsg(db));
+        g_ptr_array_free(rows, TRUE);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        DbListRow *row = g_new0(DbListRow, 1);
+        row->bssid = g_strdup((const gchar *)sqlite3_column_text(stmt, 0) ?: "");
+        row->ssid = g_strdup((const gchar *)sqlite3_column_text(stmt, 1) ?: "");
+        row->tags = g_strdup((const gchar *)sqlite3_column_text(stmt, 2) ?: "");
+        row->channels = g_strdup((const gchar *)sqlite3_column_text(stmt, 3) ?: "");
+        row->frequencies = g_strdup((const gchar *)sqlite3_column_text(stmt, 4) ?: "");
+        row->sources = g_strdup((const gchar *)sqlite3_column_text(stmt, 5) ?: "");
+        g_ptr_array_add(rows, row);
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        db_set_error(error, "read aggregate lists: %s", sqlite3_errmsg(db));
+        g_ptr_array_free(rows, TRUE);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "UPDATE networks SET security_tags=?, channels=?, frequencies=?, sources=? "
+            "WHERE bssid=? AND ssid=?",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        db_set_error(error, "prepare aggregate-list repair: %s", sqlite3_errmsg(db));
+        g_ptr_array_free(rows, TRUE);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+
+    for (guint i = 0; i < rows->len; i++) {
+        DbListRow *row = g_ptr_array_index(rows, i);
+        gchar *tags = db_merge_list(row->tags, " + ", NULL, cmp_strp);
+        gchar *channels = db_union_numeric(row->channels, NULL);
+        gchar *frequencies = db_union_numeric(row->frequencies, NULL);
+        gchar *sources = db_merge_list(row->sources, " | ", NULL, cmp_strp);
+
+        gboolean changed =
+            g_strcmp0(tags, row->tags) != 0 ||
+            g_strcmp0(channels, row->channels) != 0 ||
+            g_strcmp0(frequencies, row->frequencies) != 0 ||
+            g_strcmp0(sources, row->sources) != 0;
+
+        if (changed) {
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            sqlite3_bind_text(stmt, 1, tags, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, channels, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 3, frequencies, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 4, sources, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 5, row->bssid, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 6, row->ssid, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+                db_set_error(error, "repair aggregate lists: %s", sqlite3_errmsg(db));
+                sqlite3_finalize(stmt);
+                g_free(tags); g_free(channels); g_free(frequencies); g_free(sources);
+                g_ptr_array_free(rows, TRUE);
+                sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                return FALSE;
+            }
+        }
+        g_free(tags); g_free(channels); g_free(frequencies); g_free(sources);
+    }
+    sqlite3_finalize(stmt);
+    g_ptr_array_free(rows, TRUE);
+
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('list_dedupe_version', '1')",
+            -1, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_step(stmt) != SQLITE_DONE) {
+        db_set_error(error, "stamp aggregate-list repair: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    sqlite3_finalize(stmt);
+
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, &errmsg) != SQLITE_OK) {
+        db_set_error(error, "commit aggregate-list repair: %s",
+                     errmsg ? errmsg : sqlite3_errmsg(db));
+        sqlite3_free(errmsg);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+
 
 
 
