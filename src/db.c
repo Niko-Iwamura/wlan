@@ -741,6 +741,33 @@ gboolean wifi_db_stats(const gchar *path, guint *networks, gchar **updated_at,
     return TRUE;
 }
 
+
+gboolean wifi_db_observation_count(const gchar *path, guint64 *observations,
+                                   gchar **error) {
+    gchar *err = NULL;
+    sqlite3 *db = db_open(path, &err);
+    if (!db) {
+        if (error) *error = err; else g_free(err);
+        return FALSE;
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok = FALSE;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM observations",
+                            -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (observations)
+                *observations = (guint64)sqlite3_column_int64(stmt, 0);
+            ok = TRUE;
+        }
+    }
+    if (!ok)
+        db_set_error(error, "count persistent observations: %s", sqlite3_errmsg(db));
+    if (stmt) sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return ok;
+}
+
 gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error) {
     gchar *err = NULL;
     sqlite3 *src = db_open(src_path, &err);
