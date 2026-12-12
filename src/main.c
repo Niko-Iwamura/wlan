@@ -1958,7 +1958,7 @@ static GtkWidget *build_inspector(App *app) {
     gtk_box_pack_start(GTK_BOX(note_row), app->annotation_save_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), note_row, FALSE, FALSE, 0);
 
-    app->annotation_attach_button = gtk_button_new_with_label("Attach existing note");
+    app->annotation_attach_button = gtk_button_new_with_label("Attach note…");
     g_signal_connect(app->annotation_attach_button, "clicked", G_CALLBACK(on_attach_existing), app);
     gtk_box_pack_start(GTK_BOX(box), app->annotation_attach_button, FALSE, FALSE, 0);
 
@@ -2098,20 +2098,22 @@ static void build_ui(App *app) {
     g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), sample_button);
 
-    GtkWidget *scan_button = gtk_button_new_with_label("Read notes…");
-    gtk_widget_set_tooltip_text(scan_button,
-        "Read annotations from a folder of Sensor Logger exports");
-    g_signal_connect(scan_button, "clicked", G_CALLBACK(on_scan_folder_clicked), app);
-    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), scan_button);
+    GtkWidget *export_button = gtk_menu_button_new();
+    gtk_button_set_label(GTK_BUTTON(export_button), "Export");
+    GtkWidget *export_menu = gtk_menu_new();
 
-    GtkWidget *export_csv = gtk_button_new_with_label("Export CSV");
+    GtkWidget *export_json = gtk_menu_item_new_with_label("Export JSON…");
+    g_signal_connect(export_json, "activate", G_CALLBACK(on_export_clicked), app);
+    gtk_menu_shell_append(GTK_MENU_SHELL(export_menu), export_json);
+
+    GtkWidget *export_csv = gtk_menu_item_new_with_label("Export CSV…");
     g_object_set_data(G_OBJECT(export_csv), "csv", GINT_TO_POINTER(1));
-    g_signal_connect(export_csv, "clicked", G_CALLBACK(on_export_clicked), app);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_csv);
+    g_signal_connect(export_csv, "activate", G_CALLBACK(on_export_clicked), app);
+    gtk_menu_shell_append(GTK_MENU_SHELL(export_menu), export_csv);
 
-    GtkWidget *export_json = gtk_button_new_with_label("Export JSON");
-    g_signal_connect(export_json, "clicked", G_CALLBACK(on_export_clicked), app);
-    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_json);
+    gtk_widget_show_all(export_menu);
+    gtk_menu_button_set_popup(GTK_MENU_BUTTON(export_button), export_menu);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), export_button);
 
     gtk_widget_show_all(header);
     gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
@@ -2145,7 +2147,7 @@ static void build_ui(App *app) {
     gtk_box_pack_start(GTK_BOX(filter_row), app->channel_entry, FALSE, FALSE, 0);
 
     app->annotation_combo = gtk_combo_box_text_new();
-    gtk_widget_set_size_request(app->annotation_combo, 150, -1);
+    gtk_widget_set_size_request(app->annotation_combo, 175, -1);
     gtk_widget_set_tooltip_text(app->annotation_combo, "Filter by annotation state");
     gtk_box_pack_start(GTK_BOX(filter_row), app->annotation_combo, FALSE, FALSE, 0);
 
@@ -2161,6 +2163,12 @@ static void build_ui(App *app) {
     g_signal_connect(app->breaker_toggle, "toggled",
                      G_CALLBACK(on_breaker_toggled), app);
     gtk_box_pack_start(GTK_BOX(filter_options), app->breaker_toggle, FALSE, FALSE, 0);
+
+    GtkWidget *scan_button = gtk_button_new_with_label("Read notes…");
+    gtk_widget_set_tooltip_text(scan_button,
+        "Read annotations from a folder of Sensor Logger exports");
+    g_signal_connect(scan_button, "clicked", G_CALLBACK(on_scan_folder_clicked), app);
+    gtk_box_pack_start(GTK_BOX(filter_options), scan_button, FALSE, FALSE, 0);
 
     app->sources_label = gtk_label_new("No source loaded");
     gtk_label_set_xalign(GTK_LABEL(app->sources_label), 0);
