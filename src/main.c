@@ -1906,6 +1906,10 @@ static void on_reset_filters(GtkButton *button, gpointer data) {
 }
 
 
+static GtkTreeViewColumn *add_column(App *app, GtkTreeView *view,
+                                      const gchar *title, gint id, gint min_width,
+                                      gboolean sortable, gint sort_key);
+
 static gint compare_group_signal(GtkTreeModel *model,
                                  GtkTreeIter *a, GtkTreeIter *b,
                                  gpointer user_data) {
