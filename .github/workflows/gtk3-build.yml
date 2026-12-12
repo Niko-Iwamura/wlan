@@ -1,4 +1,4 @@
-name: GTK3 build and snapshot
+name: GTK3 build and snapshots
 
 on:
   push:
@@ -21,13 +21,18 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libgtk-3-dev libjson-glib-dev libarchive-dev libsqlite3-dev xvfb
       - name: Build application
         run: make
-      - name: Launch under Xvfb and capture the window
+      - name: Launch all pages under Xvfb
         run: |
           mkdir -p build
-          xvfb-run -a ./wifi-report-atlas --snapshot build/wlan-ui.png
-      - name: Upload GTK snapshot
+          WIFI_ATLAS_START_PAGE=0 xvfb-run -a ./wifi-report-atlas --snapshot build/observations.png
+          WIFI_ATLAS_START_PAGE=1 xvfb-run -a ./wifi-report-atlas --snapshot build/ssid-groups.png
+          WIFI_ATLAS_START_PAGE=2 xvfb-run -a ./wifi-report-atlas --snapshot build/bssid-groups.png
+          WIFI_ATLAS_START_PAGE=3 xvfb-run -a ./wifi-report-atlas --snapshot build/network-db.png
+          WIFI_ATLAS_START_PAGE=4 xvfb-run -a ./wifi-report-atlas --snapshot build/compare.png
+          WIFI_ATLAS_START_PAGE=5 xvfb-run -a ./wifi-report-atlas --snapshot build/overview.png
+      - name: Upload GTK snapshots
         uses: actions/upload-artifact@v4
         with:
-          name: wlan-gtk3-snapshot
-          path: build/wlan-ui.png
+          name: wlan-gtk3-snapshots
+          path: build/*.png
           if-no-files-found: error
