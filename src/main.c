@@ -1602,7 +1602,7 @@ static void on_page_switch(GtkNotebook *notebook, GtkWidget *page, guint page_nu
     App *app = data;
     if ((gint)page_num != app->view) {
         app->view = (gint)page_num;
-            rebuild_view(app);
+        rebuild_view(app);
         if (app->view != VIEW_OBSERVATIONS) {
             app->selected = NULL;
             update_inspector(app);
