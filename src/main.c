@@ -1265,7 +1265,6 @@ static void rebuild_db_overview(App *app) {
 
     for (guint i = 0; i < networks->len; i++) {
         DbNetwork *network = g_ptr_array_index(networks, i);
-        observation_count += network->obs_count;
 
         if (network->ssid && *network->ssid)
             g_hash_table_add(ssids, g_strdup(network->ssid));
@@ -1343,6 +1342,13 @@ static void rebuild_db_overview(App *app) {
         g_hash_table_destroy(network_bands);
     }
 
+    gchar *ledger_error = NULL;
+    if (!wifi_db_observation_count(app->db_path, &observation_count, &ledger_error)) {
+        set_status(app, "DB overview ledger: %s",
+                   ledger_error ? ledger_error : "unavailable");
+        g_free(ledger_error);
+    }
+
     const guint ssid_count = g_hash_table_size(ssids);
     const guint channel_count = g_hash_table_size(channel_stats);
     const guint registrant_count = g_hash_table_size(registrants);
@@ -1350,8 +1356,7 @@ static void rebuild_db_overview(App *app) {
     gchar *observations_text = g_strdup_printf("%" G_GUINT64_FORMAT, observation_count);
     gchar *ssid_text = g_strdup_printf("%u", ssid_count);
     gchar *channels_text = g_strdup_printf("%u", channel_count);
-    gchar *oui_text = g_strdup("%u%%");
-    g_free(oui_text);
+    gchar *oui_text;
     guint oui_percent = network_count
         ? (guint)((gdouble)resolved_networks * 100.0 / network_count + 0.5) : 0;
     oui_text = g_strdup_printf("%u%%", oui_percent);
@@ -1359,7 +1364,7 @@ static void rebuild_db_overview(App *app) {
     gchar *oui_sub = g_strdup_printf("%u registrants · %u network entries resolved",
                                       registrant_count, resolved_networks);
     set_db_overview_stat(app, 0, networks_text, "persistent BSSID / SSID records");
-    set_db_overview_stat(app, 1, observations_text, "unique observations in the ledger");
+    set_db_overview_stat(app, 1, observations_text, "deduplicated rows in the observation ledger");
     set_db_overview_stat(app, 2, ssid_text, hidden_text);
     set_db_overview_stat(app, 3, channels_text, "distinct band / channel pairs");
     set_db_overview_stat(app, 4, oui_text, oui_sub);
