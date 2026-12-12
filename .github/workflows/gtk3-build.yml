@@ -33,7 +33,7 @@ jobs:
           WIFI_ATLAS_START_PAGE=3 xvfb-run -a --server-args="-screen 0 1600x1000x24" ./wifi-report-atlas --snapshot build/network-db.png
           WIFI_ATLAS_START_PAGE=4 xvfb-run -a --server-args="-screen 0 1600x1000x24" ./wifi-report-atlas --snapshot build/compare.png
           WIFI_ATLAS_START_PAGE=5 xvfb-run -a --server-args="-screen 0 1600x1000x24" ./wifi-report-atlas --snapshot build/overview.png
-          WIFI_ATLAS_START_PAGE=6 xvfb-run -a --server-args="-screen 0 1600x1000x24" ./wifi-report-atlas --snapshot build/db-overview.png
+          WIFI_ATLAS_DB=build/db-overview-fixture.db WIFI_ATLAS_START_PAGE=6 xvfb-run -a --server-args="-screen 0 1600x1000x24" ./wifi-report-atlas data/sample.json --snapshot build/db-overview.png
       - name: Upload GTK snapshots
         uses: actions/upload-artifact@v4
         with:
