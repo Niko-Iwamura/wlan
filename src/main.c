@@ -2046,6 +2046,8 @@ static GtkWidget *build_group_page(App *app, gboolean by_bssid) {
 
     GtkWidget *view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(view), TRUE);
+    gtk_tree_selection_set_mode(gtk_tree_view_get_selection(GTK_TREE_VIEW(view)),
+                                GTK_SELECTION_MULTIPLE);
     add_column(app, GTK_TREE_VIEW(view), by_bssid ? "BSSID" : "SSID", AGG_KEY, 190, FALSE, 0);
     add_column(app, GTK_TREE_VIEW(view), "OCCURRENCES", AGG_COUNT, 100, FALSE, 0);
     add_column(app, GTK_TREE_VIEW(view), "STRONGEST", AGG_STRONGEST, 110, FALSE, 0);
@@ -2080,7 +2082,7 @@ static GtkWidget *build_network_page(App *app) {
     GtkWidget *fr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_container_set_border_width(GTK_CONTAINER(fr), 6);
     app->db_search = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app->db_search), "Filter SSID, BSSID, vendor, tag");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->db_search), "Filter SSID, BSSID, OUI registrant, tag");
     gtk_widget_set_hexpand(app->db_search, TRUE);
     g_signal_connect(app->db_search, "search-changed", G_CALLBACK(on_db_filter_changed), app);
     gtk_box_pack_start(GTK_BOX(fr), app->db_search, TRUE, TRUE, 0);
@@ -2123,6 +2125,8 @@ static GtkWidget *build_network_page(App *app) {
     GtkTreeModel *net_sort = gtk_tree_model_sort_new_with_model(GTK_TREE_MODEL(app->store_network));
     app->tree_network = gtk_tree_view_new_with_model(net_sort);
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(app->tree_network), TRUE);
+    gtk_tree_selection_set_mode(gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_network)),
+                                GTK_SELECTION_MULTIPLE);
     {
         const struct { const gchar *title; gint col; gint width; } ncols[] = {
             { "BSSID", NET_BSSID, 145 }, { "SSID", NET_SSID, 160 }, { "OBS", NET_OBS, 60 },
@@ -2394,7 +2398,7 @@ static void build_ui(App *app) {
     GtkWidget *filter_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     app->search_entry = gtk_search_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app->search_entry),
-                                   "Search SSID, BSSID, vendor or tag");
+                                   "Search SSID, BSSID, OUI registrant or tag");
     gtk_entry_set_width_chars(GTK_ENTRY(app->search_entry), 24);
     gtk_widget_set_hexpand(app->search_entry, TRUE);
     gtk_box_pack_start(GTK_BOX(filter_row), app->search_entry, TRUE, TRUE, 0);
