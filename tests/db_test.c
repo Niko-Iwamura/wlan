@@ -87,6 +87,10 @@ int main(int argc, char **argv) {
     gchar *error = NULL;
     check(wifi_db_upsert_dataset(db_path, ds, &error), "first upsert");
     if (error) { fprintf(stderr, "  err: %s\n", error); g_free(error); error = NULL; }
+    guint64 ledger_count = 0;
+    check(wifi_db_observation_count(db_path, &ledger_count, &error) && ledger_count == 8,
+          "DB API reports exact first-import ledger count");
+    g_clear_pointer(&error, g_free);
 
     guint count = 0;
     GPtrArray *rows = wifi_db_load_networks(db_path, &count, &error);
@@ -124,6 +128,9 @@ int main(int argc, char **argv) {
     tplink = find_row(rows, "cc:32:e5:2b:6c:1f");
     check(tplink && tplink->obs_count == 1, "TP-Link obs_count stays 1 after duplicate re-import");
     check(count_observations(db_path) == 8, "ledger stores only 8 unique observations");
+    check(wifi_db_observation_count(db_path, &ledger_count, &error) && ledger_count == 8,
+          "DB API count remains 8 after duplicate re-import");
+    g_clear_pointer(&error, g_free);
     g_ptr_array_unref(rows);
     dataset_free(same);
 
@@ -166,6 +173,9 @@ int main(int argc, char **argv) {
           "sources stay unique after incremental merge");
     g_ptr_array_unref(rows);
     check(count_observations(db_path) == 9, "ledger has 9 unique observations");
+    check(wifi_db_observation_count(db_path, &ledger_count, &error) && ledger_count == 9,
+          "DB API reports 9 after a genuinely new observation");
+    g_clear_pointer(&error, g_free);
 
     Dataset *extra_repeat = dataset_new();
     check(dataset_import_text(extra_repeat, extra_json, -1, "extra-copy.json", NULL),
