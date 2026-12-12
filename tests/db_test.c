@@ -23,6 +23,54 @@ static DbNetwork *find_row(GPtrArray *rows, const char *bssid) {
     return NULL;
 }
 
+
+static gboolean separated_values_are_unique(const char *text, const char *separator) {
+    gchar **parts = g_strsplit(text ? text : "", separator, -1);
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    gboolean unique = TRUE;
+    for (guint i = 0; parts[i]; i++) {
+        g_strstrip(parts[i]);
+        if (*parts[i] && !g_hash_table_add(seen, g_strdup(parts[i])))
+            unique = FALSE;
+    }
+    g_hash_table_destroy(seen);
+    g_strfreev(parts);
+    return unique;
+}
+
+static guint count_observations(const char *path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    guint count = 0;
+    if (sqlite3_open(path, &db) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM observations", -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW)
+        count = (guint)sqlite3_column_int64(stmt, 0);
+    if (stmt) sqlite3_finalize(stmt);
+    if (db) sqlite3_close(db);
+    return count;
+}
+
+static gboolean seed_duplicate_aggregate_lists(const char *path) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open(path, &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return FALSE;
+    }
+    const char *sql =
+        "UPDATE networks SET "
+        "security_tags='CCMP + CCMP + ESS + ESS', "
+        "channels='3 3 6 6', frequencies='2422 2422 2437 2437', "
+        "sources='sample.json | sample.json' "
+        "WHERE bssid='cc:32:e5:2b:6c:1f';"
+        "DELETE FROM meta WHERE key='list_dedupe_version';";
+    char *message = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &message);
+    if (message) sqlite3_free(message);
+    sqlite3_close(db);
+    return rc == SQLITE_OK;
+}
+
 int main(int argc, char **argv) {
     const char *logdir = argc > 1 ? argv[1] : ".";
 
@@ -63,15 +111,75 @@ int main(int argc, char **argv) {
     }
     g_ptr_array_unref(rows);
 
-    /* ---- second upsert of the SAME data: counts must add, not replace ---- */
-    check(wifi_db_upsert_dataset(db_path, ds, &error), "second upsert");
+    /* ---- re-import from a fresh Dataset: the persistent ledger must dedupe ---- */
+    Dataset *same = dataset_new();
+    check(dataset_import_text(same, dataset_sample_json(), -1, "sample-copy.json", NULL),
+          "same capture re-imports into a fresh Dataset");
+    check(wifi_db_upsert_dataset(db_path, same, &error), "re-upsert same observations");
     if (error) { fprintf(stderr, "  err: %s\n", error); g_free(error); error = NULL; }
     rows = wifi_db_load_networks(db_path, &count, &error);
-    check(count == 8, "still 8 networks after re-upsert");
+    check(count == 8, "still 8 network rows after duplicate re-import");
     tplink = find_row(rows, "cc:32:e5:2b:6c:1f");
-    check(tplink && tplink->obs_count == 2, "TP-Link obs_count == 2 after re-upsert");
-    check(tplink && tplink->first_seen == 1797058395678, "first_seen unchanged");
+    check(tplink && tplink->obs_count == 1, "TP-Link obs_count stays 1 after duplicate re-import");
+    check(count_observations(db_path) == 8, "ledger stores only 8 unique observations");
     g_ptr_array_unref(rows);
+    dataset_free(same);
+
+    /* ---- repair aggregate lists already polluted by older v3 builds ---- */
+    check(seed_duplicate_aggregate_lists(db_path), "seed duplicate aggregate values");
+    rows = wifi_db_load_networks(db_path, &count, &error); /* opening DB runs one-time repair */
+    tplink = find_row(rows, "cc:32:e5:2b:6c:1f");
+    check(tplink && g_strcmp0(tplink->security_tags, "CCMP + ESS") == 0,
+          "existing security tags are normalized to a set");
+    check(tplink && g_strcmp0(tplink->channels, "3 6") == 0,
+          "existing channels are normalized to a sorted set");
+    check(tplink && g_strcmp0(tplink->frequencies, "2422 2437") == 0,
+          "existing frequencies are normalized to a sorted set");
+    check(tplink && g_strcmp0(tplink->sources, "sample.json") == 0,
+          "existing source list is deduplicated");
+    g_ptr_array_unref(rows);
+
+    /* ---- a genuinely new scan updates counts but must not duplicate set fields ---- */
+    const char *extra_json =
+        "[{\"sensor\":\"WiFi\",\"time\":\"1797058435678000000\","
+        "\"level\":\"-70\",\"frequency\":\"2422\","
+        "\"capabilities\":\"[WPA2-PSK-TKIP+CCMP][RSN-PSK-TKIP+CCMP][ESS][WPS]\","
+        "\"BSSID\":\"cc:32:e5:2b:6c:1f\",\"SSID\":\"TP-Link_6C1F\"}]";
+    Dataset *extra = dataset_new();
+    check(dataset_import_text(extra, extra_json, -1, "extra.json", NULL),
+          "new observation imports");
+    check(wifi_db_upsert_dataset(db_path, extra, &error), "new observation upsert");
+    if (error) { fprintf(stderr, "  err: %s\n", error); g_free(error); error = NULL; }
+    rows = wifi_db_load_networks(db_path, &count, &error);
+    tplink = find_row(rows, "cc:32:e5:2b:6c:1f");
+    check(count == 8, "new observation does not add a duplicate network row");
+    check(tplink && tplink->obs_count == 2, "new observation increments obs_count exactly once");
+    check(tplink && g_strcmp0(tplink->channels, "3 6") == 0,
+          "new scan does not repeat existing channels");
+    check(tplink && separated_values_are_unique(tplink->security_tags, " + "),
+          "security tags stay unique after incremental merge");
+    check(tplink && separated_values_are_unique(tplink->frequencies, " "),
+          "frequencies stay unique after incremental merge");
+    check(tplink && separated_values_are_unique(tplink->sources, " | "),
+          "sources stay unique after incremental merge");
+    g_ptr_array_unref(rows);
+    check(count_observations(db_path) == 9, "ledger has 9 unique observations");
+
+    Dataset *extra_repeat = dataset_new();
+    check(dataset_import_text(extra_repeat, extra_json, -1, "extra-copy.json", NULL),
+          "same new observation loads from another export");
+    check(wifi_db_upsert_dataset(db_path, extra_repeat, &error),
+          "duplicate new observation is ignored");
+    if (error) { fprintf(stderr, "  err: %s\n", error); g_free(error); error = NULL; }
+    rows = wifi_db_load_networks(db_path, &count, &error);
+    tplink = find_row(rows, "cc:32:e5:2b:6c:1f");
+    check(tplink && tplink->obs_count == 2, "duplicate new observation does not increment counts");
+    check(tplink && !strstr(tplink->sources, "extra-copy.json"),
+          "duplicate export is not recorded as a new data source");
+    check(count_observations(db_path) == 9, "ledger remains unchanged after duplicate re-import");
+    g_ptr_array_unref(rows);
+    dataset_free(extra_repeat);
+    dataset_free(extra);
 
     /* ---- real capture: merge into the same DB ---- */
     gchar *log = g_strdup_printf("%s/2026-12-12_06-57-58.json", logdir);
@@ -96,7 +204,7 @@ int main(int argc, char **argv) {
     gchar *updated = NULL;
     check(wifi_db_stats(db_path, &stat_count, &updated, &error), "stats read");
     if (error) { fprintf(stderr, "  err: %s\n", error); g_free(error); error = NULL; }
-    check(stat_count > 8, "stats report the merged count");
+    check(stat_count == count, "stats match the loaded network row count");
     check(updated && *updated, "updated_at stamped");
     g_free(updated);
 
