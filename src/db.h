@@ -55,6 +55,9 @@ GPtrArray *wifi_db_load_networks(const gchar *path, guint *count, gchar **error)
 /* Quick stats for the info bar. @networks/@updated_at may be NULL. */
 gboolean wifi_db_stats(const gchar *path, guint *networks, gchar **updated_at,
                        gchar **error);
+/* Exact number of deduplicated rows in the persistent observation ledger. */
+gboolean wifi_db_observation_count(const gchar *path, guint64 *observations,
+                                   gchar **error);
 
 /* Consistent copy of the live database (sqlite3 backup API). */
 gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error);
