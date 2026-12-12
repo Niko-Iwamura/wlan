@@ -23,6 +23,7 @@ enum {
     VIEW_NETWORKS,
     VIEW_COMPARE,
     VIEW_OVERVIEW,
+    VIEW_DB_OVERVIEW,
     VIEW_COUNT
 };
 
@@ -90,6 +91,16 @@ typedef struct {
 
     GtkWidget *stat_value[5];
     GtkWidget *stat_sub[5];
+    GtkWidget *db_overview_stat_value[5];
+    GtkWidget *db_overview_stat_sub[5];
+    GtkWidget *db_overview_tag_grid;
+    GtkWidget *db_overview_tag_footer;
+    GtkWidget *db_overview_combo_grid;
+    GtkWidget *db_overview_combo_footer;
+    GtkWidget *db_overview_band_grid;
+    GtkWidget *db_overview_band_footer;
+    GtkWidget *db_overview_chan_grid;
+    GtkWidget *db_overview_chan_footer;
     GtkWidget *tag_grid;
     GtkWidget *tag_footer;
     GtkWidget *combo_grid;
@@ -753,6 +764,8 @@ static void on_export_db_clicked(GtkButton *button, gpointer data) {
     gtk_widget_destroy(dialog);
 }
 
+static void rebuild_db_overview(App *app);
+
 static void rebuild_view(App *app) {
     switch (app->view) {
     case VIEW_SSIDS:
@@ -765,6 +778,9 @@ static void rebuild_view(App *app) {
         rebuild_networks(app);
         break;
     case VIEW_OVERVIEW:
+        break;
+    case VIEW_DB_OVERVIEW:
+        rebuild_db_overview(app);
         break;
     case VIEW_OBSERVATIONS:
     default:
@@ -1123,6 +1139,344 @@ static void rebuild_channel_panel(App *app) {
     }
     gtk_widget_show_all(app->chan_grid);
     g_hash_table_destroy(stats);
+}
+
+
+typedef struct {
+    gchar *network_key;
+    gchar *band;
+    gdouble channel;
+} DbOverviewChannelKey;
+
+static void set_db_overview_stat(App *app, guint index,
+                                 const gchar *value, const gchar *sub) {
+    gtk_label_set_text(GTK_LABEL(app->db_overview_stat_value[index]), value);
+    gtk_label_set_text(GTK_LABEL(app->db_overview_stat_sub[index]), sub);
+}
+
+static gint db_tag_count_compare(gconstpointer a, gconstpointer b) {
+    const TagCount *aa = *(TagCount * const *)a;
+    const TagCount *bb = *(TagCount * const *)b;
+    if (aa->count != bb->count) return aa->count > bb->count ? -1 : 1;
+    return g_strcmp0(aa->tag, bb->tag);
+}
+
+static void db_add_channel_coverage(GHashTable *stats, const gchar *band,
+                                    gdouble channel, const DbNetwork *network) {
+    if (channel <= 0) return;
+    gchar *key = g_strdup_printf("%s|%g", band ? band : "Unknown band", channel);
+    ChanStat *entry = g_hash_table_lookup(stats, key);
+    if (!entry) {
+        entry = g_new0(ChanStat, 1);
+        entry->band = g_strdup(band ? band : "Unknown band");
+        entry->channel = channel;
+        entry->bssids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        g_hash_table_insert(stats, key, entry);
+    } else {
+        g_free(key);
+    }
+
+    /* The DB primary key is BSSID + SSID, so keep those distinct here too. */
+    gchar *network_key = g_strdup_printf("%s|%s", network->bssid, network->ssid);
+    if (g_hash_table_add(entry->bssids, network_key))
+        entry->obs++;
+    else
+        g_free(network_key);
+}
+
+static void db_render_ranked_tags(GtkWidget *grid, GtkWidget *footer,
+                                  GHashTable *counts, guint network_count,
+                                  gboolean aggregate_profiles) {
+    clear_container(GTK_CONTAINER(grid));
+    GPtrArray *ranked = g_ptr_array_new();
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, counts);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        g_ptr_array_add(ranked, value);
+    g_ptr_array_sort(ranked, db_tag_count_compare);
+
+    const guint n = ranked->len;
+    if (!n) {
+        gtk_grid_attach(GTK_GRID(grid),
+            label_new("No persistent network records yet.", "muted", 0), 0, 0, 5, 1);
+        gtk_label_set_text(GTK_LABEL(footer), "No database records.");
+    } else {
+        const guint common = MIN(4, n);
+        const guint rarest = n > common ? MIN(2, n - common) : 0;
+        guint row = 0;
+        for (guint i = 0; i < common; i++, row++) {
+            TagCount *tc = g_ptr_array_index(ranked, i);
+            gchar *count_text = g_strdup_printf("%u networks", tc->count);
+            attach_rank_row(grid, row, i + 1, tc->tag,
+                            aggregate_profiles ? "combo-chip" : "tag-chip",
+                            tc->pct, count_text, NULL);
+            g_free(count_text);
+        }
+        if (rarest) {
+            attach_rarest_head(grid, row++);
+            for (guint k = 0; k < rarest; k++, row++) {
+                TagCount *tc = g_ptr_array_index(ranked, n - 1 - k);
+                gchar *count_text = g_strdup_printf("%u networks", tc->count);
+                attach_rank_row(grid, row, n - k, tc->tag,
+                                aggregate_profiles ? "combo-chip-rare" : "tag-chip-rare",
+                                tc->pct, count_text, NULL);
+                g_free(count_text);
+            }
+        }
+
+        TagCount *most = g_ptr_array_index(ranked, 0);
+        TagCount *least = g_ptr_array_index(ranked, n - 1);
+        gchar *text = g_strdup_printf(
+            "Most common  %s (%u)   ·   Rarest  %s (%u)   ·   %u %s",
+            most->tag, most->count, least->tag, least->count, n,
+            aggregate_profiles ? "aggregate profiles" : "tags");
+        gtk_label_set_text(GTK_LABEL(footer), text);
+        g_free(text);
+    }
+    gtk_widget_show_all(grid);
+    g_ptr_array_free(ranked, TRUE);
+    (void)network_count;
+}
+
+static void rebuild_db_overview(App *app) {
+    guint network_count = 0;
+    gchar *error = NULL;
+    GPtrArray *networks = wifi_db_load_networks(app->db_path, &network_count, &error);
+
+    if (error) {
+        set_status(app, "DB overview: %s", error);
+        g_free(error);
+    }
+
+    GHashTable *ssids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GHashTable *registrants = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GHashTable *tag_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                   (GDestroyNotify)tag_count_free);
+    GHashTable *profiles = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GHashTable *channel_stats = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                       chan_stat_free);
+    guint64 observation_count = 0;
+    guint hidden_networks = 0;
+    guint resolved_networks = 0;
+    guint band_counts[4] = { 0, 0, 0, 0 };
+    const gchar *bands[] = { "2.4 GHz", "5 GHz", "6 GHz", "Unknown band" };
+    const gchar *band_css[] = { "band-24", "band-5", "band-6", "band-unknown" };
+
+    for (guint i = 0; i < networks->len; i++) {
+        DbNetwork *network = g_ptr_array_index(networks, i);
+        observation_count += network->obs_count;
+
+        if (network->ssid && *network->ssid)
+            g_hash_table_add(ssids, g_strdup(network->ssid));
+        else
+            hidden_networks++;
+
+        if (network->vendor && *network->vendor &&
+            g_strcmp0(network->vendor, "Unknown OUI") != 0 &&
+            !g_str_has_prefix(network->vendor, "Randomized")) {
+            resolved_networks++;
+            g_hash_table_add(registrants, g_strdup(network->vendor));
+        }
+
+        /* Tags in networks.security_tags are the unique tags accumulated over
+         * that network's observation history, not a simultaneous per-scan suite. */
+        gchar **tags = g_strsplit(network->security_tags ? network->security_tags : "",
+                                  " + ", -1);
+        GHashTable *seen_tags = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        for (guint t = 0; tags[t]; t++) {
+            g_strstrip(tags[t]);
+            if (!*tags[t] || !g_hash_table_add(seen_tags, g_strdup(tags[t]))) continue;
+            TagCount *tc = g_hash_table_lookup(tag_counts, tags[t]);
+            if (!tc) {
+                tc = g_new0(TagCount, 1);
+                tc->tag = g_strdup(tags[t]);
+                g_hash_table_insert(tag_counts, g_strdup(tags[t]), tc);
+            }
+            tc->count++;
+        }
+        g_hash_table_destroy(seen_tags);
+        g_strfreev(tags);
+
+        const gchar *profile = network->security_tags && *network->security_tags
+            ? network->security_tags : "No recorded tags";
+        guint old_profile_count = GPOINTER_TO_UINT(g_hash_table_lookup(profiles, profile));
+        g_hash_table_replace(profiles, g_strdup(profile),
+                             GUINT_TO_POINTER(old_profile_count + 1));
+
+        GHashTable *network_bands =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        gboolean had_frequency = FALSE;
+        if (network->frequencies && *network->frequencies) {
+            gchar **frequencies = g_strsplit(network->frequencies, " ", -1);
+            for (guint f = 0; frequencies[f]; f++) {
+                gchar *end = NULL;
+                gdouble mhz = g_ascii_strtod(frequencies[f], &end);
+                if (end == frequencies[f] || (end && *end) || mhz <= 0) continue;
+                had_frequency = TRUE;
+                const gchar *band = derive_band(mhz, TRUE);
+                for (guint b = 0; b < G_N_ELEMENTS(bands); b++) {
+                    if (g_strcmp0(band, bands[b]) == 0 &&
+                        g_hash_table_add(network_bands, g_strdup(band)))
+                        band_counts[b]++;
+                }
+                gdouble channel = derive_channel(mhz);
+                if (channel > 0)
+                    db_add_channel_coverage(channel_stats, band, channel, network);
+            }
+            g_strfreev(frequencies);
+        }
+
+        /* Older / incomplete DB rows may have a channel but no frequency. */
+        if (!had_frequency) {
+            if (g_hash_table_add(network_bands, g_strdup("Unknown band")))
+                band_counts[3]++;
+            gchar **channels = g_strsplit(network->channels ? network->channels : "", " ", -1);
+            for (guint c = 0; channels[c]; c++) {
+                gchar *end = NULL;
+                gdouble channel = g_ascii_strtod(channels[c], &end);
+                if (end == channels[c] || (end && *end) || channel <= 0) continue;
+                db_add_channel_coverage(channel_stats, "Unknown band", channel, network);
+            }
+            g_strfreev(channels);
+        }
+        g_hash_table_destroy(network_bands);
+    }
+
+    const guint ssid_count = g_hash_table_size(ssids);
+    const guint channel_count = g_hash_table_size(channel_stats);
+    const guint registrant_count = g_hash_table_size(registrants);
+    gchar *networks_text = g_strdup_printf("%u", network_count);
+    gchar *observations_text = g_strdup_printf("%" G_GUINT64_FORMAT, observation_count);
+    gchar *ssid_text = g_strdup_printf("%u", ssid_count);
+    gchar *channels_text = g_strdup_printf("%u", channel_count);
+    gchar *oui_text = g_strdup("%u%%");
+    g_free(oui_text);
+    guint oui_percent = network_count
+        ? (guint)((gdouble)resolved_networks * 100.0 / network_count + 0.5) : 0;
+    oui_text = g_strdup_printf("%u%%", oui_percent);
+    gchar *hidden_text = g_strdup_printf("%u hidden network entries", hidden_networks);
+    gchar *oui_sub = g_strdup_printf("%u registrants · %u network entries resolved",
+                                      registrant_count, resolved_networks);
+    set_db_overview_stat(app, 0, networks_text, "persistent BSSID / SSID records");
+    set_db_overview_stat(app, 1, observations_text, "unique observations in the ledger");
+    set_db_overview_stat(app, 2, ssid_text, hidden_text);
+    set_db_overview_stat(app, 3, channels_text, "distinct band / channel pairs");
+    set_db_overview_stat(app, 4, oui_text, oui_sub);
+    g_free(networks_text); g_free(observations_text); g_free(ssid_text);
+    g_free(channels_text); g_free(oui_text); g_free(hidden_text); g_free(oui_sub);
+
+    if (network_count) {
+        GHashTableIter tag_iter;
+        gpointer value;
+        g_hash_table_iter_init(&tag_iter, tag_counts);
+        while (g_hash_table_iter_next(&tag_iter, NULL, &value)) {
+            TagCount *tc = value;
+            tc->pct = (gdouble)tc->count * 100.0 / network_count;
+        }
+    }
+    db_render_ranked_tags(app->db_overview_tag_grid, app->db_overview_tag_footer,
+                          tag_counts, network_count, FALSE);
+
+    GHashTable *profile_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                        (GDestroyNotify)tag_count_free);
+    GHashTableIter profile_iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&profile_iter, profiles);
+    while (g_hash_table_iter_next(&profile_iter, &key, &value)) {
+        TagCount *tc = g_new0(TagCount, 1);
+        tc->tag = g_strdup(key);
+        tc->count = GPOINTER_TO_UINT(value);
+        tc->pct = network_count ? (gdouble)tc->count * 100.0 / network_count : 0;
+        g_hash_table_insert(profile_counts, g_strdup(key), tc);
+    }
+    db_render_ranked_tags(app->db_overview_combo_grid, app->db_overview_combo_footer,
+                          profile_counts, network_count, TRUE);
+
+    clear_container(GTK_CONTAINER(app->db_overview_band_grid));
+    for (guint b = 0; b < G_N_ELEMENTS(bands); b++) {
+        gdouble pct = network_count
+            ? (gdouble)band_counts[b] * 100.0 / network_count : 0.0;
+        gchar *count_text = g_strdup_printf("%u", band_counts[b]);
+        gchar *pct_text = g_strdup_printf("%.1f%%", pct);
+        GtkWidget *band_label = label_new(bands[b], "mono", 0);
+        GtkWidget *bar = gtk_progress_bar_new();
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar), MIN(pct, 100.0) / 100.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(bar), pct_text);
+        gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(bar), TRUE);
+        gtk_widget_set_hexpand(bar, TRUE);
+        add_class(bar, band_css[b]);
+        GtkWidget *count_label = label_new(count_text, "mono", 1);
+        gtk_grid_attach(GTK_GRID(app->db_overview_band_grid), band_label, 0, b, 1, 1);
+        gtk_grid_attach(GTK_GRID(app->db_overview_band_grid), bar, 1, b, 1, 1);
+        gtk_grid_attach(GTK_GRID(app->db_overview_band_grid), count_label, 2, b, 1, 1);
+        g_free(count_text); g_free(pct_text);
+    }
+    gchar *band_footer = g_strdup("Network counts; a network can appear in more than one band.");
+    gtk_label_set_text(GTK_LABEL(app->db_overview_band_footer), band_footer);
+    g_free(band_footer);
+    gtk_widget_show_all(app->db_overview_band_grid);
+
+    clear_container(GTK_CONTAINER(app->db_overview_chan_grid));
+    if (g_hash_table_size(channel_stats) == 0) {
+        gtk_grid_attach(GTK_GRID(app->db_overview_chan_grid),
+            label_new("No channel information in the persistent database.", "muted", 0),
+            0, 0, 3, 1);
+        gtk_label_set_text(GTK_LABEL(app->db_overview_chan_footer), "No channel coverage recorded.");
+    } else {
+        gtk_grid_attach(GTK_GRID(app->db_overview_chan_grid),
+                        label_new("", "kicker", 0), 0, 0, 1, 1);
+        gtk_grid_attach(GTK_GRID(app->db_overview_chan_grid),
+                        label_new("MOST COMMON", "kicker", 0), 1, 0, 1, 1);
+        gtk_grid_attach(GTK_GRID(app->db_overview_chan_grid),
+                        label_new("RAREST", "kicker", 0), 2, 0, 1, 1);
+        const gchar *scopes[] = { NULL, "2.4 GHz", "5 GHz", "6 GHz" };
+        for (guint s_i = 0; s_i < G_N_ELEMENTS(scopes); s_i++) {
+            ChanStat *most, *rare;
+            guint tied, channels;
+            channel_extremes(channel_stats, scopes[s_i], &most, &rare, &tied, &channels);
+            gboolean overall = scopes[s_i] == NULL;
+            gtk_grid_attach(GTK_GRID(app->db_overview_chan_grid),
+                label_new(overall ? "Overall" : scopes[s_i], "mono", 0), 0, s_i + 1, 1, 1);
+            for (guint k = 0; k < 2; k++) {
+                ChanStat *c = k == 0 ? most : rare;
+                GtkWidget *w;
+                if (!c) {
+                    w = label_new("—", "muted", 0);
+                } else {
+                    guint n = chan_nets(c);
+                    gchar *text = g_strdup_printf("ch %g%s%s%s · %u network%s",
+                        c->channel, overall ? " (" : "", overall ? c->band : "",
+                        overall ? ")" : "", n, n == 1 ? "" : "s");
+                    if (k == 1 && tied) {
+                        gchar *more = g_strdup_printf("%s · +%u tied", text, tied);
+                        g_free(text);
+                        text = more;
+                    }
+                    w = label_new(text, k == 0 ? "tag-chip" : "tag-chip-rare", 0);
+                    gtk_label_set_ellipsize(GTK_LABEL(w), PANGO_ELLIPSIZE_END);
+                    gtk_widget_set_tooltip_text(w, text);
+                    g_free(text);
+                }
+                gtk_widget_set_halign(w, GTK_ALIGN_START);
+                gtk_grid_attach(GTK_GRID(app->db_overview_chan_grid), w, k + 1, s_i + 1, 1, 1);
+            }
+        }
+        gchar *footer = g_strdup_printf(
+            "%u band / channel pairs · ranked by distinct BSSID / SSID records",
+            g_hash_table_size(channel_stats));
+        gtk_label_set_text(GTK_LABEL(app->db_overview_chan_footer), footer);
+        g_free(footer);
+    }
+    gtk_widget_show_all(app->db_overview_chan_grid);
+
+    g_hash_table_destroy(ssids);
+    g_hash_table_destroy(registrants);
+    g_hash_table_destroy(tag_counts);
+    g_hash_table_destroy(profiles);
+    g_hash_table_destroy(profile_counts);
+    g_hash_table_destroy(channel_stats);
+    g_ptr_array_unref(networks);
 }
 
 static GtkWidget *list_box_row_for_note(App *app, Annotation *ann, gboolean attached) {
@@ -1979,6 +2333,64 @@ static GtkWidget *build_overview_page(App *app) {
     return box;
 }
 
+
+static GtkWidget *build_db_overview_page(App *app) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+
+    GtkWidget *hint = label_new_wrap(
+        "Persistent database · all imports · independent of the Network DB table filters.",
+        "muted", 0);
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
+
+    GtkWidget *stats = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(stats), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(stats), 8);
+    const gchar *titles[] = {
+        "Networks", "Observations", "Unique SSIDs", "Channels", "OUI coverage"
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(titles); i++) {
+        GtkWidget *frame = gtk_frame_new(NULL);
+        GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        add_class(card, "stat-card");
+        gtk_container_set_border_width(GTK_CONTAINER(card), 8);
+        GtkWidget *title = label_new(titles[i], "stat-label", 0);
+        app->db_overview_stat_value[i] = label_new("0", "stat-value", 0);
+        app->db_overview_stat_sub[i] = label_new("", "stat-sub", 0);
+        gtk_box_pack_start(GTK_BOX(card), title, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(card), app->db_overview_stat_value[i], FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(card), app->db_overview_stat_sub[i], FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(frame), card);
+        gtk_widget_set_hexpand(frame, TRUE);
+        gtk_grid_attach(GTK_GRID(stats), frame, i, 0, 1, 1);
+    }
+    gtk_box_pack_start(GTK_BOX(box), stats, FALSE, FALSE, 0);
+
+    GtkWidget *panels = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(panels), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(panels), 8);
+    GtkWidget *tiles[] = {
+        build_panel(app, "DATABASE SECURITY TAGS", "Networks carrying each recorded tag",
+                    &app->db_overview_tag_grid, &app->db_overview_tag_footer),
+        build_panel(app, "AGGREGATE TAG PROFILES", "Per-network accumulated tag sets",
+                    &app->db_overview_combo_grid, &app->db_overview_combo_footer),
+        build_panel(app, "SPECTRUM", "Network coverage by band",
+                    &app->db_overview_band_grid, &app->db_overview_band_footer),
+        build_panel(app, "CHANNELS", "Most common / rarest across stored networks",
+                    &app->db_overview_chan_grid, &app->db_overview_chan_footer)
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(tiles); i++) {
+        GtkWidget *frame = gtk_frame_new(NULL);
+        gtk_container_add(GTK_CONTAINER(frame), tiles[i]);
+        gtk_widget_set_hexpand(frame, TRUE);
+        gtk_widget_set_vexpand(frame, TRUE);
+        gtk_grid_attach(GTK_GRID(panels), frame, i % 2, i / 2, 1, 1);
+    }
+    gtk_widget_set_vexpand(panels, TRUE);
+    gtk_box_pack_start(GTK_BOX(box), panels, TRUE, TRUE, 0);
+    return box;
+}
+
 static GtkWidget *build_observation_page(App *app) {
     GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
@@ -2469,6 +2881,8 @@ static void build_ui(App *app) {
                              gtk_label_new("Compare"));
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_overview_page(app),
                              gtk_label_new("Overview"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_db_overview_page(app),
+                             gtk_label_new("DB Overview"));
     g_signal_connect(app->notebook, "switch-page", G_CALLBACK(on_page_switch), app);
 
     GtkWidget *inspector = build_inspector(app);
