@@ -106,8 +106,10 @@ int main(int argc, char **argv) {
         check(strstr(tplink->channels, "3") != NULL, "channels stored");
         check(strstr(tplink->frequencies, "2422") != NULL, "frequencies stored");
         check(strstr(tplink->sources, "sample.json") != NULL, "sources stored");
-        check(tplink->vendor && strstr(tplink->vendor, "TP-Link") != NULL,
-              "vendor stored");
+        gchar *expected_vendor = resolve_vendor("cc:32:e5:2b:6c:1f");
+        check(tplink->vendor && g_strcmp0(tplink->vendor, expected_vendor) == 0,
+              "vendor matches the OUI resolver");
+        g_free(expected_vendor);
     }
     g_ptr_array_unref(rows);
 
