@@ -297,7 +297,7 @@ static void append_breaker_row(App *app, Annotation *ann) {
                        OBS_BAND, "",
                        OBS_VENDOR, "",
                        OBS_TIME, ann->time_raw ? ann->time_raw : "",
-                       OBS_BG, "#251f3f",
+                       OBS_BG, NULL,
                        OBS_POINTER, NULL,
                        -1);
     g_free(text);
@@ -1042,7 +1042,7 @@ static void update_inspector(App *app) {
     WifiRecord *r = app->selected;
     gchar *escaped_ssid = g_markup_escape_text(r->ssid, -1);
     gchar *escaped_bssid = g_markup_escape_text(r->bssid, -1);
-    gchar *title = g_strdup_printf("<b>%s</b>\n<span size=\"smaller\" foreground=\"#8fa3b8\">%s</span>",
+    gchar *title = g_strdup_printf("<b>%s</b>\n<span size=\"smaller\">%s</span>",
                                    escaped_ssid, escaped_bssid);
     gtk_label_set_markup(GTK_LABEL(app->inspector_title), title);
     g_free(escaped_ssid);
