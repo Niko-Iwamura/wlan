@@ -16,11 +16,12 @@ LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
 BIN   = wifi-report-atlas
 TEST  = model_test
 DBTEST = db_test
+OUITEST = oui_test
 SRCS  = src/main.c src/model.c src/db.c
 HDRS  = src/model.h src/db.h src/oui_table.h
 TEST_LOG_DIR ?= ../wlan/logs
 
-.PHONY: all test test-db update-oui clean
+.PHONY: all test test-db test-oui update-oui clean
 
 all: $(BIN)
 
@@ -43,8 +44,15 @@ test: $(TEST) $(DBTEST)
 test-db: $(DBTEST)
 	./$(DBTEST)
 
+$(OUITEST): tests/oui_test.c src/model.c $(HDRS)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/oui_test.c src/model.c \\
+	  $(shell pkg-config --libs json-glib-1.0 libarchive) -lm
+
+test-oui: $(OUITEST)
+	./$(OUITEST)
+
 clean:
-	rm -f $(BIN) $(TEST) $(DBTEST)
+	rm -f $(BIN) $(TEST) $(DBTEST) $(OUITEST)
 
 # Refresh the bundled IEEE MA-L / MA-M / MA-S / IAB registrant table.
 update-oui:
