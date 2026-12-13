@@ -2,6 +2,7 @@
  * Sources: standards-oui.ieee.org/{oui/oui.csv,oui28/mam.csv,oui36/oui36.csv,iab/iab.csv}
  * Regenerate with: python3 scripts/update_oui.py
  * Duplicate assignments are kept by first occurrence in IEEE file order.
+ * Unicode format controls are stripped from registrant labels.
  */
 typedef struct { const gchar *prefix; const gchar *vendor; } OuiEntry;
 
@@ -20936,7 +20937,7 @@ static const OuiEntry OUI_MAL_MAP[] = {
     { "48B9C2", "Teletics Inc." },
     { "48BA4E", "Hewlett Packard" },
     { "48BC0E", "Sichuan AI-Link Technology Co., Ltd." },
-    { "48BCA6", "​ASUNG TECHNO CO.,Ltd" },
+    { "48BCA6", "ASUNG TECHNO CO.,Ltd" },
     { "48BCE1", "Samsung Electronics Co.,Ltd" },
     { "48BD0E", "Quanta Storage Inc." },
     { "48BD3D", "New H3C Technologies Co., Ltd" },
@@ -48237,7 +48238,7 @@ static const OuiEntry OUI_MAS_MAP[] = {
     { "70B3D5266", "Spectra Displays Ltd" },
     { "70B3D5267", "Zehntner Testing Instruments" },
     { "70B3D5268", "Cardinal Scale Mfg Co" },
-    { "70B3D5269", "Gilbarco Veeder-Root  ‎" },
+    { "70B3D5269", "Gilbarco Veeder-Root  " },
     { "70B3D526A", "Talleres de Escoriaza SA" },
     { "70B3D526B", "Sorama BV" },
     { "70B3D526C", "EA Elektroautomatik GmbH & Co. KG" },
@@ -49838,7 +49839,7 @@ static const OuiEntry OUI_MAS_MAP[] = {
     { "70B3D58A9", "WoKa-Elektronik GmbH" },
     { "70B3D58AA", "TATTILE SRL" },
     { "70B3D58AB", "EMAC, Inc." },
-    { "70B3D58AC", "​ASUNG TECHNO CO.,Ltd" },
+    { "70B3D58AC", "ASUNG TECHNO CO.,Ltd" },
     { "70B3D58AD", "Global Communications Technology LLC" },
     { "70B3D58AE", "FARECO" },
     { "70B3D58AF", "QBIC COMMUNICATIONS DMCC" },
@@ -56162,7 +56163,7 @@ static const OuiEntry OUI_IAB_MAP[] = {
     { "0050C2571", "Oberon Service srl" },
     { "0050C2572", "Chell Instruments Ltd" },
     { "0050C2573", "DATAMICRO Co., Ltd." },
-    { "0050C2574", "Ingeniería AlmudÃ­ S.L." },
+    { "0050C2574", "Ingeniería AlmudÃ S.L." },
     { "0050C2575", "SOLYSTIC" },
     { "0050C2576", "Visi-tech Systems Ltd" },
     { "0050C2577", "Advanced Software Technologies" },
