@@ -48238,7 +48238,7 @@ static const OuiEntry OUI_MAS_MAP[] = {
     { "70B3D5266", "Spectra Displays Ltd" },
     { "70B3D5267", "Zehntner Testing Instruments" },
     { "70B3D5268", "Cardinal Scale Mfg Co" },
-    { "70B3D5269", "Gilbarco Veeder-Root  " },
+    { "70B3D5269", "Gilbarco Veeder-Root" },
     { "70B3D526A", "Talleres de Escoriaza SA" },
     { "70B3D526B", "Sorama BV" },
     { "70B3D526C", "EA Elektroautomatik GmbH & Co. KG" },
