@@ -26,6 +26,12 @@ and it normalizes every scan into a workable evidence table.
   extracted from the capabilities string, OUI prefix and vendor from a bundled
   offline map (unknown OUIs stay explicitly labeled).
 
+- **IEEE MAC registrants** — offline MA-L (24-bit), MA-M (28-bit), MA-S (36-bit)
+  and legacy IAB (36-bit) registries, resolved longest-prefix-first. Locally
+  administered addresses are identified as randomized; CID is excluded because
+  it does not allocate MAC addresses. The registrant is the IEEE assignee, not
+  necessarily the device manufacturer. Refresh with `make update-oui` (online).
+
 ### Analysis
 
 - **Observation stream** — sortable by SSID, BSSID, security tags, channel,
