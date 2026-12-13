@@ -16,6 +16,12 @@ static void check(int cond, const char *msg) {
     }
 }
 
+static void check_vendor(const char *mac, const char *expected, const char *msg) {
+    gchar *vendor = resolve_vendor(mac);
+    check(g_strcmp0(vendor, expected) == 0, msg);
+    g_free(vendor);
+}
+
 /* build an in-memory ZIP whose member order is fully controlled */
 static int make_test_zip(void **out, size_t *out_len,
                           const char *annotation_csv, const char *wifi_csv) {
@@ -76,18 +82,14 @@ int main(int argc, char **argv) {
 
     WifiRecord *first = g_ptr_array_index(ds->records, 0);
     check(g_strcmp0(first->vendor, "TP-Link Technologies") == 0, "OUI CC32E5 -> TP-Link");
-    check(g_strcmp0(resolve_vendor("C8:5C:E2:70:00:00"),
-                     "SYNERGY SYSTEMS AND SOLUTIONS") == 0,
-          "MA-M 28-bit assignment resolves before MA-L");
-    check(g_strcmp0(resolve_vendor("8C:1F:64:AF:A0:00"),
-                     "DATA ELECTRONIC DEVICES, INC") == 0,
-          "MA-S 36-bit assignment resolves before MA-L");
-    check(g_strcmp0(resolve_vendor("40:D8:55:0D:70:00"),
-                     "Avant Technologies") == 0,
-          "legacy IAB 36-bit assignment resolves");
-    check(g_strcmp0(resolve_vendor("02:5C:E2:70:00:00"),
-                     "Randomized MAC (locally administered)") == 0,
-          "locally administered MAC is not attributed to an IEEE registrant");
+    check_vendor("C8:5C:E2:70:00:00", "SYNERGY SYSTEMS AND SOLUTIONS",
+                 "MA-M 28-bit assignment resolves before MA-L");
+    check_vendor("8C:1F:64:AF:A0:00", "DATA ELECTRONIC DEVICES, INC",
+                 "MA-S 36-bit assignment resolves before MA-L");
+    check_vendor("40:D8:55:0D:70:00", "Avant Technologies",
+                 "legacy IAB 36-bit assignment resolves");
+    check_vendor("02:5C:E2:70:00:00", "Randomized MAC (locally administered)",
+                 "locally administered MAC is not attributed to an IEEE registrant");
     check(g_strcmp0(first->band, "2.4 GHz") == 0 && first->channel == 3,
           "2422 MHz -> channel 3 / 2.4 GHz");
     gboolean has_wpa2 = FALSE;
