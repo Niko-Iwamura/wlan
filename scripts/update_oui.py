@@ -15,7 +15,6 @@ import csv
 import io
 import sys
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,10 +78,9 @@ def generate() -> str:
     loaded = []
     for label, url, prefix_len, minimum, array_name in REGISTRIES:
         loaded.append((array_name, load_registry(label, url, prefix_len, minimum)))
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     output = (
         "/* Generated from IEEE Registration Authority MA-L, MA-M, MA-S and IAB CSV registries.\n"
-        f" * Snapshot generated on {stamp} UTC.\n"
+        " * Sources: standards-oui.ieee.org/{oui/oui.csv,oui28/mam.csv,oui36/oui36.csv,iab/iab.csv}\n"
         " * Regenerate with: python3 scripts/update_oui.py\n"
         " * Duplicate assignments are kept by first occurrence in IEEE file order.\n"
         " */\n"
