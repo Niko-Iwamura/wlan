@@ -151,7 +151,7 @@ static gchar *normalize_mac(const gchar *value) {
 }
 
 static gint oui_cmp(gconstpointer a, gconstpointer b) {
-    return strncmp(((const OuiEntry *)a)->prefix, ((const OuiEntry *)b)->prefix, 6);
+    return strcmp(((const OuiEntry *)a)->prefix, ((const OuiEntry *)b)->prefix);
 }
 
 gchar *resolve_oui(const gchar *bssid) {
@@ -164,17 +164,42 @@ gchar *resolve_oui(const gchar *bssid) {
 
 gchar *resolve_vendor(const gchar *bssid) {
     gchar *mac = normalize_mac(bssid);
-    if (strlen(mac) >= 6) {
+    gsize mac_len = strlen(mac);
+    if (mac_len >= 6) {
+        /* The U/L bit means this address is locally administered (e.g. Wi-Fi
+         * privacy randomization). It must not be attributed to an IEEE vendor. */
         if (g_ascii_xdigit_value(mac[1]) & 0x2) {
             g_free(mac);
             return g_strdup("Randomized MAC (locally administered)");
         }
-        OuiEntry key = { mac, NULL };
-        const OuiEntry *hit = bsearch(&key, OUI_MAP, G_N_ELEMENTS(OUI_MAP) - 1,
-                                      sizeof(OuiEntry), oui_cmp);
-        if (hit) {
-            g_free(mac);
-            return g_strdup(hit->vendor);
+
+        /* Longest-prefix match: MA-S and legacy IAB (36-bit), MA-M (28-bit),
+         * then MA-L (24-bit). A short prefix must never shadow a narrower
+         * assignment carved out of its address space. */
+        const struct {
+            guint length;
+            const OuiEntry *entries;
+            gsize count;
+        } tables[] = {
+            { 9, OUI_MAS_MAP, OUI_MAS_COUNT },
+            { 9, OUI_IAB_MAP, OUI_IAB_COUNT },
+            { 7, OUI_MAM_MAP, OUI_MAM_COUNT },
+            { 6, OUI_MAL_MAP, OUI_MAL_COUNT }
+        };
+        for (guint i = 0; i < G_N_ELEMENTS(tables); i++) {
+            if (mac_len < tables[i].length) continue;
+            gchar prefix[10];
+            memcpy(prefix, mac, tables[i].length);
+            prefix[tables[i].length] = '\0';
+            OuiEntry key = { prefix, NULL };
+            const OuiEntry *hit = bsearch(&key, tables[i].entries,
+                                          tables[i].count, sizeof(OuiEntry),
+                                          oui_cmp);
+            if (hit) {
+                gchar *vendor = g_strdup(hit->vendor);
+                g_free(mac);
+                return vendor;
+            }
         }
     }
     g_free(mac);
