@@ -47,8 +47,8 @@ def load_registry(label: str, url: str, prefix_len: int, minimum: int):
     duplicates = 0
     for line, row in enumerate(reader, start=2):
         prefix = row["Assignment"].strip().upper()
-        vendor = "".join(ch for ch in row["Organization Name"].strip()
-                         if unicodedata.category(ch) != "Cf")
+        vendor = "".join(ch for ch in row["Organization Name"]
+                         if unicodedata.category(ch) != "Cf").strip()
         if row["Registry"] != label or len(prefix) != prefix_len:
             raise ValueError(f"{label}:{line}: invalid registry or prefix length")
         try:
