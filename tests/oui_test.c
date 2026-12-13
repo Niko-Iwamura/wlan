@@ -17,7 +17,7 @@ static void check_vendor(const char *mac, const char *expected, const char *labe
 }
 
 int main(void) {
-    check_vendor("CC:32:E5:2B:6C:1F", "TP-Link Technologies",
+    check_vendor("CC:32:E5:2B:6C:1F", "TP-LINK TECHNOLOGIES CO.,LTD.",
                  "MA-L 24-bit OUI");
     check_vendor("C8:5C:E2:70:00:00", "SYNERGY SYSTEMS AND SOLUTIONS",
                  "MA-M 28-bit assignment");
