@@ -45,7 +45,7 @@ test-db: $(DBTEST)
 	./$(DBTEST)
 
 $(OUITEST): tests/oui_test.c src/model.c $(HDRS)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/oui_test.c src/model.c \\
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/oui_test.c src/model.c \
 	  $(shell pkg-config --libs json-glib-1.0 libarchive) -lm
 
 test-oui: $(OUITEST)
