@@ -1,8 +1,7 @@
 /* Generated from IEEE Registration Authority MA-L, MA-M, MA-S and IAB CSV registries.
- * Snapshot mirrored from runZeroInc/mac-tracker/data/ieee on 2026-12-13 UTC.
- * Regenerate from the authoritative IEEE CSV endpoints with:
- *   python3 scripts/update_oui.py
- * MA-L duplicate assignments are preserved by first occurrence in IEEE file order.
+ * Sources: standards-oui.ieee.org/{oui/oui.csv,oui28/mam.csv,oui36/oui36.csv,iab/iab.csv}
+ * Regenerate with: python3 scripts/update_oui.py
+ * Duplicate assignments are kept by first occurrence in IEEE file order.
  */
 typedef struct { const gchar *prefix; const gchar *vendor; } OuiEntry;
 
