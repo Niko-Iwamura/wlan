@@ -81,7 +81,7 @@ int main(int argc, char **argv) {
     check(st.annotations == 1, "sample annotation count");
 
     WifiRecord *first = g_ptr_array_index(ds->records, 0);
-    check(g_strcmp0(first->vendor, "TP-Link Technologies") == 0, "OUI CC32E5 -> TP-Link");
+    check(g_strcmp0(first->vendor, "TP-LINK TECHNOLOGIES CO.,LTD.") == 0, "OUI CC32E5 -> TP-Link");
     check_vendor("C8:5C:E2:70:00:00", "SYNERGY SYSTEMS AND SOLUTIONS",
                  "MA-M 28-bit assignment resolves before MA-L");
     check_vendor("8C:1F:64:AF:A0:00", "DATA ELECTRONIC DEVICES, INC",
