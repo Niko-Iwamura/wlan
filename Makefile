@@ -20,7 +20,7 @@ SRCS  = src/main.c src/model.c src/db.c
 HDRS  = src/model.h src/db.h src/oui_table.h
 TEST_LOG_DIR ?= ../wlan/logs
 
-.PHONY: all test test-db clean
+.PHONY: all test test-db update-oui clean
 
 all: $(BIN)
 
@@ -45,3 +45,7 @@ test-db: $(DBTEST)
 
 clean:
 	rm -f $(BIN) $(TEST) $(DBTEST)
+
+# Refresh the bundled IEEE MA-L / MA-M / MA-S / IAB registrant table.
+update-oui:
+	python3 scripts/update_oui.py
