@@ -848,32 +848,34 @@ GPtrArray *wifi_db_load_networks(const gchar *path, guint *count, gchar **error)
             n->sources = g_strdup((const gchar *)sqlite3_column_text(stmt, 7) ?: "");
             n->extra = g_strdup((const gchar *)sqlite3_column_text(stmt, 8) ?: "");
             n->network_extra = g_strdup((const gchar *)sqlite3_column_text(stmt, 9) ?: "");
+            /* column order: 10 obs_count, 11 signal_min, 12 signal_max, 13 signal_avg,
+             * 14 first_seen, 15 last_seen, 16 first_lat, 17 first_lon, 18 last_lat, 19 last_lon */
             n->obs_count = (guint)sqlite3_column_int64(stmt, 10);
-            if (sqlite3_column_type(stmt, 10) != SQLITE_NULL) {
+            if (sqlite3_column_type(stmt, 11) != SQLITE_NULL) {
                 n->has_signal = TRUE;
-                n->signal_min = sqlite3_column_double(stmt, 10);
-                n->signal_max = sqlite3_column_double(stmt, 11);
-                n->signal_avg = sqlite3_column_double(stmt, 12);
+                n->signal_min = sqlite3_column_double(stmt, 11);
+                n->signal_max = sqlite3_column_double(stmt, 12);
+                n->signal_avg = sqlite3_column_double(stmt, 13);
             }
-            if (sqlite3_column_type(stmt, 13) != SQLITE_NULL) {
+            if (sqlite3_column_type(stmt, 14) != SQLITE_NULL) {
                 n->has_seen = TRUE;
-                n->first_seen = sqlite3_column_int64(stmt, 13);
-                n->last_seen = sqlite3_column_int64(stmt, 14);
+                n->first_seen = sqlite3_column_int64(stmt, 14);
+                n->last_seen = sqlite3_column_int64(stmt, 15);
                 n->first_seen_text = format_timestamp(n->first_seen, "");
                 n->last_seen_text = format_timestamp(n->last_seen, "");
             } else {
                 n->first_seen_text = g_strdup("");
                 n->last_seen_text = g_strdup("");
             }
-            if (sqlite3_column_type(stmt, 15) != SQLITE_NULL) {
+            if (sqlite3_column_type(stmt, 16) != SQLITE_NULL) {
                 n->has_first_loc = TRUE;
-                n->first_lat = sqlite3_column_double(stmt, 15);
-                n->first_lon = sqlite3_column_double(stmt, 16);
+                n->first_lat = sqlite3_column_double(stmt, 16);
+                n->first_lon = sqlite3_column_double(stmt, 17);
             }
-            if (sqlite3_column_type(stmt, 17) != SQLITE_NULL) {
+            if (sqlite3_column_type(stmt, 18) != SQLITE_NULL) {
                 n->has_last_loc = TRUE;
-                n->last_lat = sqlite3_column_double(stmt, 17);
-                n->last_lon = sqlite3_column_double(stmt, 18);
+                n->last_lat = sqlite3_column_double(stmt, 18);
+                n->last_lon = sqlite3_column_double(stmt, 19);
             }
             g_ptr_array_add(out, n);
         }
