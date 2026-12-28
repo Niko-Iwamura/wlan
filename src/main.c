@@ -1765,14 +1765,98 @@ static void drop_sample_if_only(App *app, const gchar *path) {
     dataset_clear(app->ds);
 }
 
-static void import_path(App *app, const gchar *path) {
+/* Parses one file and merges only the rows it added into the persistent DB.
+ * FALSE is returned (and a line appended to @failures) when the file could not
+ * be imported. *added / *dups accumulate the session deltas; the first DB error
+ * is kept in @db_error for the caller to report. */
+static gboolean import_one_file(App *app, const gchar *path, GString *failures,
+                                guint *added, guint *dups, gchar **db_error) {
     GError *error = NULL;
-    drop_sample_if_only(app, path);
-    guint records_before = app->ds->records->len;
-    guint dup_before = app->ds->duplicate_records;
+    guint before = app->ds->records->len, dup = app->ds->duplicate_records;
     if (!dataset_import_file(app->ds, path, &error)) {
-        gchar *message = g_strdup_printf("Could not import %s:\n%s", path,
-                                         error ? error->message : "unknown error");
+        g_string_append_printf(failures, "%s: %s\n", path,
+                               error ? error->message : "unknown error");
+        g_clear_error(&error);
+        return FALSE;
+    }
+    *added += app->ds->records->len - before;
+    *dups += app->ds->duplicate_records - dup;
+    if (app->db_path && app->ds->records->len > before) {
+        Dataset *delta = dataset_slice_new(app->ds, before);
+        gchar *err = NULL;
+        if (!wifi_db_upsert_dataset(app->db_path, delta, &err) && !*db_error)
+            *db_error = err ? err : g_strdup("unknown error"); /* first error is reported */
+        else
+            g_free(err);
+        dataset_free(delta);
+    }
+    return TRUE;
+}
+
+/* Imports every path in @paths as one batch: the note scan of the surrounding
+ * folders, the UI rebuild and the status line run once after the last file.
+ * (They used to run per file, so a 37-file selection rebuilt the whole window
+ * 37 times and re-parsed every sibling export.) */
+static void import_paths(App *app, const gchar **paths, guint n_paths) {
+    if (!n_paths) return;
+    drop_sample_if_only(app, paths[0]);
+    if (!app->scanned)
+        app->scanned = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    GString *failures = g_string_new("");
+    GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free); /* folders to scan for notes */
+    gchar *db_error = NULL;
+    guint added = 0, dups = 0, imported = 0;
+    for (guint i = 0; i < n_paths; i++) {
+        if (!import_one_file(app, paths[i], failures, &added, &dups, &db_error)) continue;
+        imported++;
+        gchar *canon = g_canonicalize_filename(paths[i], NULL);
+        gchar *dir = g_path_get_dirname(canon);
+        g_hash_table_add(app->scanned, canon);   /* table owns canon */
+        gboolean known = FALSE;
+        for (guint d = 0; d < dirs->len && !known; d++)
+            known = g_strcmp0(g_ptr_array_index(dirs, d), dir) == 0;
+        if (known) g_free(dir); else g_ptr_array_add(dirs, dir);
+    }
+
+    if (imported) {
+        /* read the notes of every other export next to the imported files too */
+        guint notes_new = 0;
+        for (guint d = 0; d < dirs->len; d++)
+            notes_new += scan_annotation_dir(app, g_ptr_array_index(dirs, d), NULL);
+
+        GString *extra = g_string_new("");
+        if (dups) g_string_append_printf(extra, " · %u duplicate observations skipped", dups);
+        if (notes_new) g_string_append_printf(extra, " · +%u notes read from folder", notes_new);
+        if (db_error) g_string_append_printf(extra, " · DB: %s", db_error);
+        if (failures->len)
+            g_string_append_printf(extra, " · %u file%s failed", n_paths - imported,
+                                   n_paths - imported == 1 ? "" : "s");
+        guint db_networks = 0;
+        if (app->db_path && added && !db_error)
+            wifi_db_stats(app->db_path, &db_networks, NULL, NULL);
+
+        rebuild_all(app);
+        update_inspector(app);
+        if (imported != 1)
+            set_status(app, db_networks
+                ? "Imported %u files — %u observations (+%u), %u annotations · DB now holds %u networks%s"
+                : "Imported %u files — %u observations (+%u), %u annotations%s",
+                imported, app->ds->records->len, added, app->ds->annotations->len, db_networks, extra->str);
+        else if (db_networks)
+            set_status(app, "Imported %s — %u observations, %u annotations · DB now holds %u networks%s",
+                       paths[0], app->ds->records->len, app->ds->annotations->len, db_networks, extra->str);
+        else
+            set_status(app, "Imported %s — %u observations, %u annotations%s",
+                       paths[0], app->ds->records->len, app->ds->annotations->len, extra->str);
+        g_string_free(extra, TRUE);
+    }
+    g_ptr_array_unref(dirs);
+
+    if (failures->len) {
+        gchar *message = g_strdup_printf("Could not import %u file%s:\n%s",
+                                         n_paths - imported, n_paths - imported == 1 ? "" : "s",
+                                         failures->str);
         GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(app->window),
                                                    GTK_DIALOG_DESTROY_WITH_PARENT,
                                                    GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
@@ -1780,50 +1864,13 @@ static void import_path(App *app, const gchar *path) {
         gtk_dialog_run(GTK_DIALOG(dialog));
         gtk_widget_destroy(dialog);
         g_free(message);
-        if (error) g_error_free(error);
-        return;
     }
+    g_string_free(failures, TRUE);
+    g_free(db_error);
+}
 
-    /* merge only the rows that came from THIS file into the persistent DB */
-    guint db_networks = 0;
-    if (app->db_path && app->ds->records->len > records_before) {
-        Dataset *delta = dataset_slice_new(app->ds, records_before);
-        gchar *db_error = NULL;
-        if (wifi_db_upsert_dataset(app->db_path, delta, &db_error)) {
-            wifi_db_stats(app->db_path, &db_networks, NULL, NULL);
-        } else if (db_error) {
-            set_status(app, "DB: %s", db_error);
-            g_free(db_error);
-        }
-        dataset_free(delta);
-    }
-
-    /* read the notes of every other export next to this file too */
-    guint dup_new = app->ds->duplicate_records - dup_before;
-    guint notes_new = 0;
-    {
-        gchar *canon = g_canonicalize_filename(path, NULL);
-        gchar *dir = g_path_get_dirname(canon);
-        if (!app->scanned)
-            app->scanned = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-        g_hash_table_add(app->scanned, canon);   /* table owns canon */
-        notes_new = scan_annotation_dir(app, dir, NULL);
-        g_free(dir);
-    }
-    GString *extra_s = g_string_new("");
-    if (dup_new) g_string_append_printf(extra_s, " · %u duplicate observations skipped", dup_new);
-    if (notes_new) g_string_append_printf(extra_s, " · +%u notes read from folder", notes_new);
-    gchar *extra = g_string_free(extra_s, FALSE);
-
-    rebuild_all(app);
-    update_inspector(app);
-    if (db_networks)
-        set_status(app, "Imported %s — %u observations, %u annotations · DB now holds %u networks%s",
-                   path, app->ds->records->len, app->ds->annotations->len, db_networks, extra);
-    else
-        set_status(app, "Imported %s — %u observations, %u annotations%s",
-                   path, app->ds->records->len, app->ds->annotations->len, extra);
-    g_free(extra);
+static void import_path(App *app, const gchar *path) {
+    import_paths(app, &path, 1);
 }
 
 /* ---------- live capture (tools/wifi2csv.sh through pkexec) ---------- */
@@ -2093,11 +2140,13 @@ static void on_import_clicked(GtkButton *button, gpointer data) {
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
-        for (GSList *p = files; p; p = p->next) {
-            import_path(app, (const gchar *)p->data);
-            g_free(p->data);
-        }
-        g_slist_free(files);
+        guint n = g_slist_length(files);
+        const gchar **paths = g_new(const gchar *, n ? n : 1);
+        guint i = 0;
+        for (GSList *p = files; p; p = p->next) paths[i++] = p->data;
+        import_paths(app, paths, n);   /* one rebuild + note scan for the whole selection */
+        g_free(paths);
+        g_slist_free_full(files, g_free);
     }
     gtk_widget_destroy(dialog);
 }
@@ -2431,18 +2480,22 @@ static void on_drag_data_received(GtkWidget *widget, GdkDragContext *context,
     gchar **uris = gtk_selection_data_get_uris(data);
     gboolean ok = FALSE;
     if (uris) {
+        GPtrArray *paths = g_ptr_array_new(); /* gchar* from g_filename_from_uri */
         for (guint i = 0; uris[i]; i++) {
             GError *error = NULL;
             gchar *path = g_filename_from_uri(uris[i], NULL, &error);
             if (path) {
-                import_path(app, path);
+                g_ptr_array_add(paths, path);
                 ok = TRUE;
-                g_free(path);
             } else if (error) {
                 g_error_free(error);
             }
         }
         g_strfreev(uris);
+        if (paths->len)
+            import_paths(app, (const gchar **)paths->pdata, paths->len);
+        for (guint i = 0; i < paths->len; i++) g_free(g_ptr_array_index(paths, i));
+        g_ptr_array_free(paths, TRUE);
     }
     gtk_drag_finish(context, ok, FALSE, time);
 }
@@ -3453,9 +3506,7 @@ int main(int argc, char **argv) {
     if (start_page && *start_page) app_set_view(app, atoi(start_page));
 
     if (argc > 1) {
-        for (int i = 1; i < argc; i++)
-            import_path(app, argv[i]);
-        rebuild_all(app);
+        import_paths(app, (const gchar **)(argv + 1), (guint)(argc - 1));
     } else {
         GError *error = NULL;
         if (dataset_import_text(app->ds, dataset_sample_json(), -1,
