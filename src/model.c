@@ -259,7 +259,7 @@ void record_free(gpointer p) {
     if (!r) return;
     g_free(r->id); g_free(r->ssid); g_free(r->bssid); g_free(r->oui);
     g_free(r->vendor); g_free(r->capabilities); g_free(r->band);
-    g_free(r->time_raw); g_free(r->source_file);
+    g_free(r->time_raw); g_free(r->source_file); g_free(r->extra);
     g_ptr_array_free(r->tags, TRUE);
     g_ptr_array_free(r->annotation_ids, TRUE);
     g_free(r);
@@ -539,6 +539,31 @@ static gchar *stable_record_id(const gchar *source, guint row_index,
     return g_strdup_printf("r-%08x-%u", hash, row_index);
 }
 
+/* every column without a dedicated field: values as lines, "1" flags joined */
+static gchar *record_extra(JsonObject *o) {
+    static const gchar *core[] = { "sensor", "time", "level", "frequency", "channel", "band",
+        "capabilities", "securityTags", "BSSID", "SSID", "oui", "vendor", "annotationIds",
+        "annotationText", "sourceFile", NULL };
+    GString *values = g_string_new(""), *flags = g_string_new("");
+    GList *keys = json_object_get_members(o);
+    for (GList *k = keys; k; k = k->next) {
+        const gchar *key = k->data;
+        if (g_strv_contains(core, key)) continue;
+        gchar *v = obj_string(o, key);
+        if (g_str_has_prefix(key, "dot11")) {
+            if (strcmp(v, "1") == 0)
+                g_string_append_printf(flags, "%s%s", flags->len ? ", " : "", key);
+        } else if (*v) {
+            g_string_append_printf(values, "%s: %s\n", key, v);
+        }
+        g_free(v);
+    }
+    g_list_free(keys);
+    if (flags->len) g_string_append_printf(values, "flags: %s", flags->str);
+    g_string_free(flags, TRUE);
+    return g_string_free(values, FALSE);
+}
+
 static WifiRecord *record_from_object(JsonObject *o, const gchar *source, guint row_index) {
     WifiRecord *r = record_new();
 
@@ -595,6 +620,7 @@ static WifiRecord *record_from_object(JsonObject *o, const gchar *source, guint 
         }
     }
 
+    r->extra = record_extra(o);
     r->oui = resolve_oui(r->bssid);
     r->vendor = resolve_vendor(r->bssid);
     r->source_file = sdup(source);

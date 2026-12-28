@@ -45,6 +45,7 @@ typedef struct {
     gboolean has_location;
     gdouble latitude, longitude;
     gdouble loc_accuracy;     /* metres, 0 = unknown */
+    gchar *extra;             /* other columns: "key: value" lines + set flags */
 } WifiRecord;
 
 typedef struct {

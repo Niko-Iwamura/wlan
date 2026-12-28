@@ -1605,6 +1605,13 @@ static void update_inspector(App *app) {
         "<b>Capabilities</b>  %s\n"
         "<b>Source</b>  %s",
         channel, r->band, freq, time, oui_esc, vendor_esc, tags_esc, caps, src_esc);
+    if (r->extra && *r->extra) {
+        gchar *extra_esc = g_markup_escape_text(r->extra, -1);
+        gchar *full = g_strconcat(details, "\n", extra_esc, NULL);
+        g_free(extra_esc);
+        g_free(details);
+        details = full;
+    }
     gtk_label_set_markup(GTK_LABEL(app->inspector_details), details);
     gtk_widget_set_tooltip_text(app->inspector_details, r->source_file);
     g_free(src_plain);
@@ -2945,7 +2952,11 @@ static void build_ui(App *app) {
     GtkWidget *inspector = build_inspector(app);
     GtkWidget *workspace = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_paned_pack1(GTK_PANED(workspace), app->notebook, TRUE, FALSE);
-    gtk_paned_pack2(GTK_PANED(workspace), inspector, FALSE, FALSE);
+    GtkWidget *inspector_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(inspector_scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(inspector_scroll), inspector);
+    gtk_paned_pack2(GTK_PANED(workspace), inspector_scroll, FALSE, FALSE);
     gtk_paned_set_position(GTK_PANED(workspace), 1100);
     gtk_box_pack_start(GTK_BOX(root), workspace, TRUE, TRUE, 0);
 
