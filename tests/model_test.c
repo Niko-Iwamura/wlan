@@ -165,6 +165,53 @@ int main(int argc, char **argv) {
     compare_result_free(cmp);
     dataset_free(real);
 
+    /* ---- network catalog is folded in incrementally, file after file ---- */
+    {
+        /* a second capture that sees a sample BSSID again (new time, new level)
+         * plus one network the sample does not know */
+        const char *more_json =
+            "[{\"sensor\":\"WiFi\",\"time\":\"1797058495678000000\",\"level\":\"-70\",\"frequency\":\"2412\","
+            "\"capabilities\":\"[WPA2-PSK-CCMP][ESS]\",\"BSSID\":\"cc:32:e5:2b:6c:1f\",\"SSID\":\"TP-Link_6C1F\"},"
+            "{\"sensor\":\"WiFi\",\"time\":\"1797058495678000000\",\"level\":\"-55\",\"frequency\":\"2437\","
+            "\"capabilities\":\"[WPA2-PSK-CCMP][ESS]\",\"BSSID\":\"aa:bb:cc:dd:ee:ff\",\"SSID\":\"Newcomer\"}]";
+        Dataset *inc = dataset_new();
+        check(dataset_import_text(inc, dataset_sample_json(), -1, "sample.json", NULL),
+              "incremental catalog: sample imports");
+        check(g_hash_table_size(inc->networks) == 8, "incremental catalog: 8 networks after the first file");
+        check(dataset_import_text(inc, more_json, -1, "more.json", NULL),
+              "incremental catalog: second capture imports");
+        check(g_hash_table_size(inc->networks) == 9, "incremental catalog: 9 networks after the second file");
+        NetworkEntry *seen = g_hash_table_lookup(inc->networks, "cc:32:e5:2b:6c:1f");
+        check(seen && seen->obs_count == 2 && seen->min_level == -70 && seen->max_level == -69 &&
+              seen->sources->len == 2 && seen->channels->len == 2,
+              "incremental catalog: known BSSID merged across both files");
+        /* a third import made only of duplicates must leave the catalog alone */
+        check(dataset_import_text(inc, more_json, -1, "more-copy.json", NULL) &&
+              inc->duplicate_records == 2 && g_hash_table_size(inc->networks) == 9 &&
+              seen->obs_count == 2 && seen->sources->len == 2,
+              "incremental catalog: duplicate-only import changes nothing");
+
+        /* the incrementally built catalog must equal a from-scratch build */
+        Dataset *ref = dataset_slice_new(inc, 0);
+        gboolean same = g_hash_table_size(ref->networks) == g_hash_table_size(inc->networks);
+        GHashTableIter it;
+        gpointer key, value;
+        g_hash_table_iter_init(&it, inc->networks);
+        while (same && g_hash_table_iter_next(&it, &key, &value)) {
+            const NetworkEntry *a = value;
+            const NetworkEntry *b = g_hash_table_lookup(ref->networks, key);
+            same = b && a->obs_count == b->obs_count && a->level_samples == b->level_samples &&
+                   a->min_level == b->min_level && a->max_level == b->max_level &&
+                   a->first_seen == b->first_seen && a->last_seen == b->last_seen &&
+                   g_strcmp0(a->ssid, b->ssid) == 0 && g_strcmp0(a->extra, b->extra) == 0 &&
+                   a->tags->len == b->tags->len && a->sources->len == b->sources->len &&
+                   a->channels->len == b->channels->len && a->frequencies->len == b->frequencies->len;
+        }
+        check(same, "incremental catalog equals a from-scratch build");
+        dataset_free(ref);
+        dataset_free(inc);
+    }
+
     /* ---- sorting ---- */
     Dataset *sortds = dataset_new();
     dataset_import_text(sortds, dataset_sample_json(), -1, "sample.json", NULL);

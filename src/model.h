@@ -112,6 +112,7 @@ typedef struct {
     GPtrArray *annotations;   /* Annotation* */
     GPtrArray *metadata;      /* JsonNode* */
     GHashTable *networks;     /* bssid -> NetworkEntry* */
+    guint networks_built;     /* records [0..networks_built) are folded into networks */
     GPtrArray *sources;       /* gchar* */
     GPtrArray *warnings;      /* gchar* */
     guint manual_annotation_counter;

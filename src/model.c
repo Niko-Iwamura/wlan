@@ -451,6 +451,7 @@ void dataset_clear(Dataset *ds) {
     g_ptr_array_set_size(ds->annotations, 0);
     g_ptr_array_set_size(ds->metadata, 0);
     g_hash_table_remove_all(ds->networks);
+    ds->networks_built = 0;
     g_ptr_array_set_size(ds->sources, 0);
     g_ptr_array_set_size(ds->warnings, 0);
     g_clear_pointer(&ds->record_keys, g_hash_table_destroy);
@@ -1465,10 +1466,14 @@ static void network_upsert_record(Dataset *ds, WifiRecord *r) {
     network_entry_add_rich(e, r);
 }
 
+/* Folds every record that is not in the catalog yet into ds->networks.
+ * Records are append-only, so after an import this only touches the rows that
+ * import added; rebuilding the whole table after every file made a bulk import
+ * of N files cost N full passes over the growing dataset. */
 void dataset_build_networks(Dataset *ds) {
-    g_hash_table_remove_all(ds->networks);
-    for (guint i = 0; i < ds->records->len; i++)
+    for (guint i = ds->networks_built; i < ds->records->len; i++)
         network_upsert_record(ds, g_ptr_array_index(ds->records, i));
+    ds->networks_built = ds->records->len;
     /* materialise each network's merged extra blob */
     GHashTableIter it; gpointer v;
     g_hash_table_iter_init(&it, ds->networks);
