@@ -1,5 +1,8 @@
 # build artifacts / binaries
 wifi-report-atlas*
+model_test
+db_test
+oui_test
 *.o
 *.so
 *.exe
