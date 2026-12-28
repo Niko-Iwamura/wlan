@@ -29,7 +29,8 @@ enum {
 
 enum {
     OBS_SSID, OBS_BSSID, OBS_TAGS, OBS_CHANNEL, OBS_FREQUENCY, OBS_SIGNAL,
-    OBS_BAND, OBS_VENDOR, OBS_TIME, OBS_POSITION, OBS_BG, OBS_POINTER, OBS_N
+    OBS_BAND, OBS_VENDOR, OBS_TIME, OBS_POSITION, OBS_BG, OBS_POINTER,
+    OBS_BW, OBS_PHY, OBS_COUNTRY, OBS_WPS, OBS_N
 };
 
 enum {
@@ -38,7 +39,8 @@ enum {
 
 enum {
     NET_BSSID, NET_SSID, NET_OBS, NET_RANGE, NET_CHANNELS, NET_TAGS,
-    NET_FIRST, NET_VENDOR, NET_FIRST_POS, NET_LAST_POS, NET_N
+    NET_FIRST, NET_VENDOR, NET_FIRST_POS, NET_LAST_POS, NET_EXTRA,
+    NET_BW, NET_PHY, NET_COUNTRY, NET_WPS, NET_N
 };
 
 typedef struct {
@@ -317,6 +319,10 @@ static void append_breaker_row(App *app, Annotation *ann) {
                        OBS_VENDOR, "",
                        OBS_TIME, when,
                        OBS_POSITION, pos,
+                       OBS_BW, "",
+                       OBS_PHY, "",
+                       OBS_COUNTRY, "",
+                       OBS_WPS, "",
                        OBS_BG, NULL,
                        OBS_POINTER, NULL,
                        -1);
@@ -383,6 +389,13 @@ static void rebuild_observations(App *app) {
         gchar *signal = signal_text(r->has_level, r->level);
         gchar *time = format_timestamp(r->timestamp_ms, r->time_raw);
         gchar *position = r->has_location ? g_strdup_printf("%.5f, %.5f", r->latitude, r->longitude) : g_strdup("—");
+        gchar *bw = r->has_bw_mhz ? g_strdup_printf("%g MHz", r->bw_mhz) : g_strdup("—");
+        gchar *phy = (r->phy && *r->phy) ? g_strdup(r->phy) : g_strdup("—");
+        gchar *country = (r->country && *r->country) ? g_strdup(r->country) : g_strdup("—");
+        gchar *wps = (r->wps_manufacturer && *r->wps_manufacturer && r->wps_model && *r->wps_model)
+            ? g_strdup_printf("%s %s", r->wps_manufacturer, r->wps_model)
+            : ((r->wps_manufacturer && *r->wps_manufacturer) ? g_strdup(r->wps_manufacturer)
+            : ((r->wps_model && *r->wps_model) ? g_strdup(r->wps_model) : g_strdup("—")));
         gtk_list_store_set(app->store_obs, &iter,
                            OBS_SSID, r->ssid,
                            OBS_BSSID, *r->bssid ? r->bssid : "—",
@@ -394,6 +407,10 @@ static void rebuild_observations(App *app) {
                            OBS_VENDOR, r->vendor,
                            OBS_TIME, time,
                            OBS_POSITION, position,
+                           OBS_BW, bw,
+                           OBS_PHY, phy,
+                           OBS_COUNTRY, country,
+                           OBS_WPS, wps,
                            OBS_BG, NULL,
                            OBS_POINTER, r,
                            -1);
@@ -403,6 +420,10 @@ static void rebuild_observations(App *app) {
         g_free(signal);
         g_free(time);
         g_free(position);
+        g_free(bw);
+        g_free(phy);
+        g_free(country);
+        g_free(wps);
     }
     /* the SECURITY column is as wide as the longest full tag list */
     if (sec_width > 0)
@@ -620,6 +641,14 @@ static void rebuild_networks(App *app) {
             gchar *tags = n->security_tags && *n->security_tags ? g_strdup(n->security_tags) : g_strdup("—");
             gchar *fpos = n->has_first_loc ? g_strdup_printf("%.5f, %.5f", n->first_lat, n->first_lon) : g_strdup("—");
             gchar *lpos = n->has_last_loc ? g_strdup_printf("%.5f, %.5f", n->last_lat, n->last_lon) : g_strdup("—");
+            gchar *extra_one = n->extra && *n->extra ? g_strdup(n->extra) : g_strdup("—");
+            gchar *bw = extra_lookup(n->network_extra, "bw_mhz");
+            gchar *phy = extra_lookup(n->network_extra, "phy");
+            gchar *country = extra_lookup(n->network_extra, "country");
+            gchar *wps = extra_lookup(n->network_extra, "wps_manufacturer");
+            gchar *wpsm = extra_lookup(n->network_extra, "wps_model");
+            gchar *wps_text = wps && wpsm && *wps && *wpsm ? g_strdup_printf("%s %s", wps, wpsm)
+                : (wps && *wps ? g_strdup(wps) : (wpsm && *wpsm ? g_strdup(wpsm) : NULL));
             GtkTreeIter iter;
             gtk_list_store_append(app->store_network, &iter);
             gtk_list_store_set(app->store_network, &iter,
@@ -633,8 +662,14 @@ static void rebuild_networks(App *app) {
                                NET_VENDOR, n->vendor,
                                NET_FIRST_POS, fpos,
                                NET_LAST_POS, lpos,
+                               NET_EXTRA, extra_one,
+                               NET_BW, bw && *bw ? bw : "—",
+                               NET_PHY, phy && *phy ? phy : "—",
+                               NET_COUNTRY, country && *country ? country : "—",
+                               NET_WPS, wps_text ? wps_text : "—",
                                -1);
-            g_free(range); g_free(tags); g_free(fpos); g_free(lpos);
+            g_free(range); g_free(tags); g_free(fpos); g_free(lpos); g_free(extra_one);
+            g_free(bw); g_free(phy); g_free(country); g_free(wps); g_free(wpsm); g_free(wps_text);
         }
         g_ptr_array_unref(rows);
     } else {
@@ -657,6 +692,18 @@ static void rebuild_networks(App *app) {
             gchar *first = format_timestamp(e->first_seen, "");
             gchar *fpos = e->has_first_loc ? g_strdup_printf("%.5f, %.5f", e->first_lat, e->first_lon) : g_strdup("—");
             gchar *lpos = e->has_last_loc ? g_strdup_printf("%.5f, %.5f", e->last_lat, e->last_lon) : g_strdup("—");
+            gchar *extra_one = e->extra && *e->extra ? g_strdup(e->extra) : g_strdup("—");
+            gchar *bw = e->has_bw ? g_strdup_printf("%g", e->bw_mhz) : NULL;
+            gchar *phy = e->phys && e->phys->len ? g_strdup((gchar *)g_ptr_array_index(e->phys, 0)) : NULL;
+            gchar *country = e->countries && e->countries->len ? g_strdup((gchar *)g_ptr_array_index(e->countries, 0)) : NULL;
+            gchar *wps_text = NULL;
+            if (e->wps_manus && e->wps_manus->len && e->wps_models && e->wps_models->len)
+                wps_text = g_strdup_printf("%s %s", (gchar *)g_ptr_array_index(e->wps_manus, 0),
+                                           (gchar *)g_ptr_array_index(e->wps_models, 0));
+            else if (e->wps_manus && e->wps_manus->len)
+                wps_text = g_strdup((gchar *)g_ptr_array_index(e->wps_manus, 0));
+            else if (e->wps_models && e->wps_models->len)
+                wps_text = g_strdup((gchar *)g_ptr_array_index(e->wps_models, 0));
             GtkTreeIter iter;
             gtk_list_store_append(app->store_network, &iter);
             gtk_list_store_set(app->store_network, &iter,
@@ -670,8 +717,14 @@ static void rebuild_networks(App *app) {
                                NET_VENDOR, e->vendor,
                                NET_FIRST_POS, fpos,
                                NET_LAST_POS, lpos,
+                               NET_EXTRA, extra_one,
+                               NET_BW, bw ? bw : "—",
+                               NET_PHY, phy ? phy : "—",
+                               NET_COUNTRY, country ? country : "—",
+                               NET_WPS, wps_text ? wps_text : "—",
                                -1);
-            g_free(range); g_free(channels); g_free(first); g_free(tagstr); g_free(fpos); g_free(lpos);
+            g_free(range); g_free(channels); g_free(first); g_free(tagstr); g_free(fpos); g_free(lpos); g_free(extra_one);
+            g_free(bw); g_free(phy); g_free(country); g_free(wps_text);
         }
         network_entries_free(entries);
     }
@@ -2521,6 +2574,38 @@ static GtkWidget *table_copy_button(GtkTreeView *view) {
     return button;
 }
 
+/* one check item per view column; toggling shows/hides it */
+static void on_column_toggled(GtkCheckMenuItem *item, gpointer data) {
+    GtkTreeViewColumn *col = GTK_TREE_VIEW_COLUMN(data);
+    gtk_tree_view_column_set_visible(col, gtk_check_menu_item_get_active(item));
+}
+
+static void build_column_menu(GtkMenu *menu, GtkTreeView *view) {
+    GList *cols = gtk_tree_view_get_columns(view);
+    for (GList *l = cols; l; l = l->next) {
+        GtkTreeViewColumn *col = GTK_TREE_VIEW_COLUMN(l->data);
+        const gchar *title = gtk_tree_view_column_get_title(col);
+        if (!title || !*title) continue;
+        GtkWidget *item = gtk_check_menu_item_new_with_label(title);
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item),
+                                       gtk_tree_view_column_get_visible(col));
+        g_signal_connect(item, "toggled", G_CALLBACK(on_column_toggled), col);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    }
+    g_list_free(cols);
+}
+
+static GtkWidget *table_columns_button(GtkTreeView *view) {
+    GtkWidget *button = gtk_menu_button_new();
+    gtk_button_set_label(GTK_BUTTON(button), "Columns");
+    gtk_widget_set_tooltip_text(button, "Show or hide table columns");
+    GtkWidget *menu = gtk_menu_new();
+    build_column_menu(GTK_MENU(menu), view);
+    gtk_widget_show_all(menu);
+    gtk_menu_button_set_popup(GTK_MENU_BUTTON(button), menu);
+    return button;
+}
+
 static GtkWidget *table_toolbar(GtkTreeView *view) {
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_container_set_border_width(GTK_CONTAINER(bar), 4);
@@ -2528,6 +2613,7 @@ static GtkWidget *table_toolbar(GtkTreeView *view) {
     gtk_label_set_xalign(GTK_LABEL(hint), 0);
     gtk_widget_set_hexpand(hint, TRUE);
     gtk_box_pack_start(GTK_BOX(bar), hint, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(bar), table_columns_button(view), FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(bar), table_copy_button(view), FALSE, FALSE, 0);
     return bar;
 }
@@ -2698,7 +2784,8 @@ static GtkWidget *build_observation_page(App *app) {
     app->store_obs = gtk_list_store_new(OBS_N,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_POINTER);
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_POINTER,
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     app->tree_obs = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app->store_obs));
     gtk_tree_view_set_headers_clickable(GTK_TREE_VIEW(app->tree_obs), TRUE);
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(app->tree_obs), TRUE);
@@ -2735,6 +2822,10 @@ static GtkWidget *build_observation_page(App *app) {
         "IEEE registration holder for the address block; not necessarily the device manufacturer.");
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "CAPTURED", OBS_TIME, 150, TRUE, SORT_TIMESTAMP);
     add_column(app, GTK_TREE_VIEW(app->tree_obs), "POSITION", OBS_POSITION, 170, FALSE, 0);
+    add_column(app, GTK_TREE_VIEW(app->tree_obs), "BW", OBS_BW, 80, FALSE, 0);
+    add_column(app, GTK_TREE_VIEW(app->tree_obs), "PHY", OBS_PHY, 75, FALSE, 0);
+    add_column(app, GTK_TREE_VIEW(app->tree_obs), "COUNTRY", OBS_COUNTRY, 90, FALSE, 0);
+    add_column(app, GTK_TREE_VIEW(app->tree_obs), "WPS", OBS_WPS, 180, FALSE, 0);
 
     GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(app->tree_obs));
     g_signal_connect(selection, "changed", G_CALLBACK(on_obs_selection_changed), app);
@@ -2840,7 +2931,8 @@ static GtkWidget *build_network_page(App *app) {
     app->store_network = gtk_list_store_new(NET_N,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_UINT, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING);
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     GtkTreeModel *net_sort = gtk_tree_model_sort_new_with_model(GTK_TREE_MODEL(app->store_network));
     app->tree_network = gtk_tree_view_new_with_model(net_sort);
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(app->tree_network), TRUE);
@@ -2852,7 +2944,9 @@ static GtkWidget *build_network_page(App *app) {
             { "SIGNAL RANGE", NET_RANGE, 190 }, { "CHANNELS", NET_CHANNELS, 150 },
             { "SECURITY TAGS", NET_TAGS, 220 }, { "FIRST SEEN", NET_FIRST, 150 },
             { "OUI REGISTRANT", NET_VENDOR, 170 }, { "FIRST POS", NET_FIRST_POS, 150 },
-            { "LAST POS", NET_LAST_POS, 150 },
+            { "LAST POS", NET_LAST_POS, 150 }, { "EXTRA", NET_EXTRA, 260 },
+            { "BW", NET_BW, 80 }, { "PHY", NET_PHY, 80 },
+            { "COUNTRY", NET_COUNTRY, 90 }, { "WPS", NET_WPS, 170 },
         };
         for (guint i = 0; i < G_N_ELEMENTS(ncols); i++) {
             GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
@@ -2866,6 +2960,8 @@ static GtkWidget *build_network_page(App *app) {
         }
     }
     gtk_container_add(GTK_CONTAINER(scrolled), app->tree_network);
+    gtk_box_pack_end(GTK_BOX(bar), table_columns_button(GTK_TREE_VIEW(app->tree_network)),
+                     FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(bar), table_copy_button(GTK_TREE_VIEW(app->tree_network)),
                      FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), scrolled, TRUE, TRUE, 0);

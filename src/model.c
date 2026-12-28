@@ -18,6 +18,8 @@
 
 static gchar *sdup(const gchar *s) { return g_strdup(s ? s : ""); }
 
+static gboolean extra_key_is_stable(const gchar *key);
+
 static gchar *lower_sdup(const gchar *s) {
     if (!s) return g_strdup("");
     gchar *out = g_utf8_strdown(s, -1);
@@ -154,6 +156,23 @@ static gint oui_cmp(gconstpointer a, gconstpointer b) {
     return strcmp(((const OuiEntry *)a)->prefix, ((const OuiEntry *)b)->prefix);
 }
 
+gchar *extra_lookup(const gchar *blob, const gchar *key) {
+    if (!blob || !*blob || !key || !*key) return NULL;
+    gchar **lines = g_strsplit(blob, "\n", -1);
+    gchar *hit = NULL;
+    gsize klen = strlen(key);
+    for (guint i = 0; lines[i] && !hit; i++) {
+        const gchar *line = g_strstrip(lines[i]);
+        if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            const gchar *v = line + klen + 1;
+            while (*v == ' ') v++;
+            hit = g_strdup(v);
+        }
+    }
+    g_strfreev(lines);
+    return hit;
+}
+
 gchar *resolve_oui(const gchar *bssid) {
     gchar *mac = normalize_mac(bssid);
     if (strlen(mac) < 6) { g_free(mac); return g_strdup("—"); }
@@ -260,6 +279,8 @@ void record_free(gpointer p) {
     g_free(r->id); g_free(r->ssid); g_free(r->bssid); g_free(r->oui);
     g_free(r->vendor); g_free(r->capabilities); g_free(r->band);
     g_free(r->time_raw); g_free(r->source_file); g_free(r->extra);
+    g_free(r->phy); g_free(r->country);
+    g_free(r->wps_manufacturer); g_free(r->wps_model);
     g_ptr_array_free(r->tags, TRUE);
     g_ptr_array_free(r->annotation_ids, TRUE);
     g_free(r);
@@ -289,6 +310,11 @@ void network_entry_free(gpointer p) {
     g_ptr_array_free(e->sources, TRUE);
     if (e->extra_lines) g_ptr_array_free(e->extra_lines, TRUE);
     g_free(e->extra);
+    if (e->bws) g_ptr_array_free(e->bws, TRUE);
+    if (e->phys) g_ptr_array_free(e->phys, TRUE);
+    if (e->countries) g_ptr_array_free(e->countries, TRUE);
+    if (e->wps_manus) g_ptr_array_free(e->wps_manus, TRUE);
+    if (e->wps_models) g_ptr_array_free(e->wps_models, TRUE);
     g_free(e);
 }
 
@@ -311,7 +337,9 @@ static void network_entry_add_int(GArray *arr, gint value) {
 }
 
 /* Merge the record's extra blob ("key: value\n" lines) into the network,
- * keeping unique non-empty lines so a BSSID seen many times carries one copy. */
+ * keeping unique non-empty lines so a BSSID seen many times carries one copy.
+ * Volatile per-scan keys (seconds_elapsed, *_dbm, ...) are dropped here: they
+ * are unique per row and would otherwise flood the blob with one line per scan. */
 static void network_entry_add_extra(NetworkEntry *e, const gchar *extra) {
     if (!extra || !*extra) return;
     if (!e->extra_lines) e->extra_lines = g_ptr_array_new_with_free_func(g_free);
@@ -320,12 +348,52 @@ static void network_entry_add_extra(NetworkEntry *e, const gchar *extra) {
         gchar *line = g_strdup(lines[i]);
         g_strstrip(line);
         if (!*line) { g_free(line); continue; }
+        /* drop the volatile key line ("key: value") */
+        gchar *colon = strchr(line, ':');
+        if (colon) {
+            gchar *key = g_strndup(line, colon - line);
+            g_strstrip(key);
+            gboolean volatile_key = !extra_key_is_stable(key);
+            g_free(key);
+            if (volatile_key) { g_free(line); continue; }
+        }
         gboolean dup = FALSE;
         for (guint j = 0; j < e->extra_lines->len; j++)
             if (g_strcmp0(g_ptr_array_index(e->extra_lines, j), line) == 0) { dup = TRUE; break; }
         if (!dup) g_ptr_array_add(e->extra_lines, line); else g_free(line);
     }
     g_strfreev(lines);
+}
+
+static void network_entry_add_str(GPtrArray *arr, const gchar *value) {
+    if (!value || !*value) return;
+    for (guint i = 0; i < arr->len; i++)
+        if (g_strcmp0(g_ptr_array_index(arr, i), value) == 0) return;
+    g_ptr_array_add(arr, g_strdup(value));
+}
+
+/* Aggregate the stable rich-capture columns of one observation. */
+static void network_entry_add_rich(NetworkEntry *e, WifiRecord *r) {
+    if (r->has_bw_mhz) {
+        e->has_bw = TRUE;
+        e->bw_mhz = e->bw_mhz > 0 ? MAX(e->bw_mhz, r->bw_mhz) : r->bw_mhz;
+    }
+    if (r->has_stations) {
+        e->has_stations = TRUE;
+        e->stations_total += r->stations;
+        e->stations = e->stations_total / (gint64)MAX(1, e->obs_count);
+    }
+    if (r->has_chan_util) {
+        e->has_chan_util = TRUE;
+        e->chan_util_pct = e->chan_util_samples
+            ? (e->chan_util_pct * e->chan_util_samples + r->chan_util_pct) / (e->chan_util_samples + 1)
+            : r->chan_util_pct;
+        e->chan_util_samples++;
+    }
+    network_entry_add_str(e->phys, r->phy);
+    network_entry_add_str(e->countries, r->country);
+    network_entry_add_str(e->wps_manus, r->wps_manufacturer);
+    network_entry_add_str(e->wps_models, r->wps_model);
 }
 
 gboolean record_has_annotation(WifiRecord *r) {
@@ -559,11 +627,27 @@ static gchar *stable_record_id(const gchar *source, guint row_index,
     return g_strdup_printf("r-%08x-%u", hash, row_index);
 }
 
+/* rich-capture columns that must never merge into a per-BSSID blob:
+ * unique per scan (seconds_elapsed, last_seen_ms, *_dbm signal columns). */
+static gboolean extra_key_is_stable(const gchar *key) {
+    return g_strcmp0(key, "seconds_elapsed") &&
+           g_strcmp0(key, "last_seen_ms") &&
+           g_strcmp0(key, "link_signal_dbm") &&
+           g_strcmp0(key, "sta_signal_dbm") &&
+           g_strcmp0(key, "sta_signal_chain0_dbm") &&
+           g_strcmp0(key, "sta_signal_chain1_dbm") &&
+           g_strcmp0(key, "sta_signal_avg_dbm") &&
+           g_strcmp0(key, "sta_beacon_signal_avg_dbm");
+}
+
 /* every column without a dedicated field: values as lines, "1" flags joined */
 static gchar *record_extra(JsonObject *o) {
     static const gchar *core[] = { "sensor", "time", "level", "frequency", "channel", "band",
         "capabilities", "securityTags", "BSSID", "SSID", "oui", "vendor", "annotationIds",
-        "annotationText", "sourceFile", NULL };
+        "annotationText", "sourceFile", "bw_mhz", "phy", "country", "wps_manufacturer",
+        "wps_model", "stations", "chan_util_pct", "link_signal_dbm", "sta_signal_dbm",
+        "sta_signal_chain0_dbm", "sta_signal_chain1_dbm", "sta_signal_avg_dbm",
+        "sta_beacon_signal_avg_dbm", "last_seen_ms", NULL };
     GString *values = g_string_new(""), *flags = g_string_new("");
     GList *keys = json_object_get_members(o);
     for (GList *k = keys; k; k = k->next) {
@@ -582,6 +666,24 @@ static gchar *record_extra(JsonObject *o) {
     if (flags->len) g_string_append_printf(values, "flags: %s", flags->str);
     g_string_free(flags, TRUE);
     return g_string_free(values, FALSE);
+}
+
+/* rich-capture columns parsed into real fields (columns exist when the source has them) */
+static void record_parse_rich_fields(JsonObject *o, WifiRecord *r) {
+    r->has_bw_mhz = obj_number(o, "bw_mhz", &r->bw_mhz);
+    r->phy = obj_string(o, "phy");
+    r->country = obj_string(o, "country");
+    r->wps_manufacturer = obj_string(o, "wps_manufacturer");
+    r->wps_model = obj_string(o, "wps_model");
+    { gdouble v; if (obj_number(o, "stations", &v)) { r->has_stations = TRUE; r->stations = (gint)v; } else r->has_stations = FALSE; }
+    r->has_chan_util = obj_number(o, "chan_util_pct", &r->chan_util_pct);
+    r->has_link_signal_dbm = obj_number(o, "link_signal_dbm", &r->link_signal_dbm);
+    r->has_sta_signal_dbm = obj_number(o, "sta_signal_dbm", &r->sta_signal_dbm);
+    r->has_sta_signal_avg_dbm = obj_number(o, "sta_signal_avg_dbm", &r->sta_signal_avg_dbm);
+    r->has_sta_beacon_avg_dbm = obj_number(o, "sta_beacon_signal_avg_dbm", &r->sta_beacon_avg_dbm);
+    r->has_sta_chain0_dbm = obj_number(o, "sta_signal_chain0_dbm", &r->sta_chain0_dbm);
+    r->has_sta_chain1_dbm = obj_number(o, "sta_signal_chain1_dbm", &r->sta_chain1_dbm);
+    r->has_seconds_elapsed = obj_number(o, "seconds_elapsed", &r->seconds_elapsed);
 }
 
 /* undo iw's \xHH SSID escaping; NULL = keep the escaped text */
@@ -667,6 +769,11 @@ static WifiRecord *record_from_object(JsonObject *o, const gchar *source, guint 
     }
 
     r->extra = record_extra(o);
+    record_parse_rich_fields(o, r);
+    r->phy = r->phy ? r->phy : g_strdup("");
+    r->country = r->country ? r->country : g_strdup("");
+    r->wps_manufacturer = r->wps_manufacturer ? r->wps_manufacturer : g_strdup("");
+    r->wps_model = r->wps_model ? r->wps_model : g_strdup("");
     r->oui = resolve_oui(r->bssid);
     r->vendor = resolve_vendor(r->bssid);
     r->source_file = sdup(source);
@@ -1314,6 +1421,11 @@ static NetworkEntry *network_get_or_create(Dataset *ds, WifiRecord *r) {
         e->sources = g_ptr_array_new_with_free_func(g_free);
         e->extra_lines = NULL;
         e->extra = NULL;
+        e->bws = g_ptr_array_new_with_free_func(g_free);
+        e->phys = g_ptr_array_new_with_free_func(g_free);
+        e->countries = g_ptr_array_new_with_free_func(g_free);
+        e->wps_manus = g_ptr_array_new_with_free_func(g_free);
+        e->wps_models = g_ptr_array_new_with_free_func(g_free);
         g_hash_table_insert(ds->networks, g_strdup(key), e);
     }
     g_free(key);
@@ -1350,6 +1462,7 @@ static void network_upsert_record(Dataset *ds, WifiRecord *r) {
         network_entry_add_tag(e, g_ptr_array_index(r->tags, i));
     network_entry_add_source(e, r->source_file);
     network_entry_add_extra(e, r->extra);
+    network_entry_add_rich(e, r);
 }
 
 void dataset_build_networks(Dataset *ds) {

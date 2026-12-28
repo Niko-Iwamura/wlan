@@ -46,6 +46,21 @@ typedef struct {
     gdouble latitude, longitude;
     gdouble loc_accuracy;     /* metres, 0 = unknown */
     gchar *extra;             /* other columns: "key: value" lines + set flags */
+    /* rich-capture columns, parsed into real fields ("has" = column present) */
+    gboolean has_bw_mhz; gdouble bw_mhz;
+    gchar *phy;              /* "" when absent */
+    gchar *country;          /* "" when absent */
+    gchar *wps_manufacturer; /* "" when absent */
+    gchar *wps_model;        /* "" when absent */
+    gboolean has_stations; gint stations;
+    gboolean has_chan_util; gdouble chan_util_pct;
+    gboolean has_link_signal_dbm; gdouble link_signal_dbm;
+    gboolean has_sta_signal_dbm; gdouble sta_signal_dbm;
+    gboolean has_sta_signal_avg_dbm; gdouble sta_signal_avg_dbm;
+    gboolean has_sta_beacon_avg_dbm; gdouble sta_beacon_avg_dbm;
+    gboolean has_sta_chain0_dbm; gdouble sta_chain0_dbm;
+    gboolean has_sta_chain1_dbm; gdouble sta_chain1_dbm;
+    gboolean has_seconds_elapsed; gdouble seconds_elapsed;
 } WifiRecord;
 
 typedef struct {
@@ -80,6 +95,12 @@ typedef struct {
     GPtrArray *sources;       /* gchar* */
     GPtrArray *extra_lines;   /* unique "key: value" lines merged from records */
     gchar *extra;             /* joined extra_lines, ready for DB */
+    /* per-BSSID aggregates of rich-capture columns (only stable keys merge) */
+    GPtrArray *bws, *phys, *countries, *wps_manus, *wps_models;
+    gboolean has_bw; gdouble bw_mhz;
+    gboolean has_stations; gint stations;
+    gboolean has_chan_util; gdouble chan_util_pct;
+    gint64 stations_total, chan_util_samples; /* running sums while merging */
     gboolean has_first_loc;
     gdouble first_lat, first_lon;
     gboolean has_last_loc;
@@ -175,6 +196,9 @@ const gchar *derive_band(gdouble frequency, gboolean has_frequency);
 GPtrArray *extract_security_tags(const gchar *capabilities);
 gchar *resolve_oui(const gchar *bssid);
 gchar *resolve_vendor(const gchar *bssid);
+/* First "key: value" line in a blob (or NULL). Used to pull per-network rich
+ * fields (bw_mhz, phy, country, ...) out of the merged extra blobs. */
+gchar *extra_lookup(const gchar *blob, const gchar *key);
 gint64 parse_timestamp_ms(const gchar *raw);
 gchar *format_timestamp(gint64 timestamp_ms, const gchar *fallback);
 

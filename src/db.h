@@ -23,6 +23,7 @@ typedef struct {
     gchar *frequencies;      /* "2412 2437 5745" */
     gchar *sources;          /* "file.json | other.zip" */
     gchar *extra;            /* merged "key: value" lines from rich captures */
+    gchar *network_extra;    /* per-BSSID rich fields: bw_mhz/phy/country/wps lines */
     guint obs_count;
     gboolean has_signal;
     gdouble signal_min;
