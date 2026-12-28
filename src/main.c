@@ -1774,11 +1774,12 @@ static void import_path(App *app, const gchar *path) {
 }
 
 /* ---------- live capture (tools/wifi2csv.sh through pkexec) ---------- */
-#define CAPTURE_INTERVAL_S 20
 static GSubprocess *capture_proc;
 static gchar *capture_csv;
 static guint capture_timer;
 static GtkWidget *capture_button;
+static GtkWidget *capture_spin;       /* seconds between scans, 0 = back to back */
+static GFileMonitor *capture_monitor; /* auto-import when the CSV grows */
 
 static void capture_load(App *app) {
     gchar *text = NULL;
@@ -1790,8 +1791,16 @@ static void capture_load(App *app) {
 }
 
 static gboolean capture_tick(gpointer data) {
+    capture_timer = 0;
     capture_load(data);
-    return G_SOURCE_CONTINUE;
+    return G_SOURCE_REMOVE;
+}
+
+static void capture_changed(GFileMonitor *m, GFile *file, GFile *other,
+                            GFileMonitorEvent event, gpointer data) {
+    (void)m; (void)file; (void)other; (void)event;
+    if (!capture_timer) /* short delay so a whole scan is on disk */
+        capture_timer = g_timeout_add_seconds(1, capture_tick, data);
 }
 
 static void capture_done(GObject *src, GAsyncResult *res, gpointer data) {
@@ -1799,7 +1808,9 @@ static void capture_done(GObject *src, GAsyncResult *res, gpointer data) {
     GError *error = NULL;
     gboolean ok = g_subprocess_wait_check_finish(G_SUBPROCESS(src), res, &error);
     if (capture_timer) { g_source_remove(capture_timer); capture_timer = 0; }
+    g_clear_object(&capture_monitor);
     capture_load(app);
+    gtk_widget_set_sensitive(capture_spin, TRUE);
     gtk_button_set_label(GTK_BUTTON(capture_button), "Record");
     gtk_widget_set_sensitive(capture_button, TRUE);
     if (ok) set_status(app, "Capture saved: %s", capture_csv);
@@ -1825,14 +1836,20 @@ static void on_capture_clicked(GtkButton *button, gpointer data) {
     gchar *name = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S_WLAN.csv");
     g_free(capture_csv);
     capture_csv = g_build_filename(dir, name, NULL);
-    gchar *interval = g_strdup_printf("%d", CAPTURE_INTERVAL_S);
+    gchar *interval = g_strdup_printf("%d",
+        gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(capture_spin)));
     GError *error = NULL;
     capture_proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, &error,
         "pkexec", "/bin/bash", script, interval, capture_csv, "0", "stdin-stop", NULL);
     if (capture_proc) {
         gtk_button_set_label(button, "Stop");
         set_status(app, "Recording to %s", capture_csv);
-        capture_timer = g_timeout_add_seconds(CAPTURE_INTERVAL_S, capture_tick, app);
+        gtk_widget_set_sensitive(capture_spin, FALSE);
+        GFile *csv = g_file_new_for_path(capture_csv);
+        capture_monitor = g_file_monitor_file(csv, G_FILE_MONITOR_NONE, NULL, NULL);
+        if (capture_monitor)
+            g_signal_connect(capture_monitor, "changed", G_CALLBACK(capture_changed), app);
+        g_object_unref(csv);
         g_subprocess_wait_check_async(capture_proc, NULL, capture_done, app);
     } else {
         set_status(app, "Capture failed: %s", error->message);
@@ -2914,6 +2931,10 @@ static void build_ui(App *app) {
     capture_button = gtk_button_new_with_label("Record");
     g_signal_connect(capture_button, "clicked", G_CALLBACK(on_capture_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), capture_button);
+    capture_spin = gtk_spin_button_new_with_range(0, 3600, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(capture_spin), 20);
+    gtk_widget_set_tooltip_text(capture_spin, "Seconds to wait between scans (0 = back to back)");
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), capture_spin);
 
     GtkWidget *sample_button = gtk_button_new_with_label("Sample");
     g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);

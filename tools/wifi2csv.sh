@@ -308,7 +308,7 @@ while :; do
     echo "$(date +%T) scan#$n BSS=$(printf '%s\n' "$rows" | wc -l)" >&2
   fi
   (( COUNT > 0 && n >= COUNT )) && break
-  if awk -v i="$INTERVAL" 'BEGIN{exit !(i>0)}'; then sleep "$INTERVAL"; fi
+  if awk -v i="$INTERVAL" 'BEGIN{exit !(i>0)}'; then sleep "$INTERVAL" & wait $!; fi  # wait: a stop signal is handled at once
 done
 rm -f "$PIDF"
 echo "готово -> $OUT / $RAW (сканов: $n)" >&2
