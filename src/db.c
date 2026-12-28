@@ -481,21 +481,72 @@ static gboolean db_normalize_network_lists(sqlite3 *db, gchar **error) {
 
 
 
-static void db_upsert_entry(sqlite3 *db, NetworkEntry *e) {
+/* The per-network SELECT + UPSERT are prepared once per upsert call: parsing
+ * the long ON CONFLICT statement for every network dominated bulk imports. */
+typedef struct {
+    sqlite3_stmt *select;   /* stored aggregate lists of one network */
+    sqlite3_stmt *upsert;   /* INSERT ... ON CONFLICT(bssid, ssid) DO UPDATE */
+} DbUpsertStmts;
+
+static const char *DB_UPSERT_SQL =
+    "INSERT INTO networks (bssid, ssid, oui, vendor, security_tags, channels, frequencies, sources, extra, network_extra,"
+    " obs_count, signal_min, signal_max, signal_sum, signal_samples, signal_avg, first_seen, last_seen,"
+    " first_lat, first_lon, last_lat, last_lon)"
+    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    " ON CONFLICT(bssid, ssid) DO UPDATE SET"
+    "  obs_count = obs_count + excluded.obs_count,"
+    "  signal_sum = signal_sum + excluded.signal_sum,"
+    "  signal_samples = signal_samples + excluded.signal_samples,"
+    "  signal_min = MIN(COALESCE(signal_min, excluded.signal_min), COALESCE(excluded.signal_min, signal_min)),"
+    "  signal_max = MAX(COALESCE(signal_max, excluded.signal_max), COALESCE(excluded.signal_max, signal_max)),"
+    "  signal_avg = (signal_sum + excluded.signal_sum) / NULLIF(signal_samples + excluded.signal_samples, 0),"
+    "  first_seen = MIN(COALESCE(first_seen, excluded.first_seen), COALESCE(excluded.first_seen, first_seen)),"
+    "  last_seen = MAX(COALESCE(last_seen, excluded.last_seen), COALESCE(excluded.last_seen, last_seen)),"
+    "  first_lat = CASE WHEN excluded.first_seen < COALESCE(first_seen, excluded.first_seen) THEN excluded.first_lat ELSE first_lat END,"
+    "  first_lon = CASE WHEN excluded.first_seen < COALESCE(first_seen, excluded.first_seen) THEN excluded.first_lon ELSE first_lon END,"
+    "  last_lat = CASE WHEN excluded.last_seen > COALESCE(last_seen, excluded.last_seen) THEN excluded.last_lat ELSE last_lat END,"
+    "  last_lon = CASE WHEN excluded.last_seen > COALESCE(last_seen, excluded.last_seen) THEN excluded.last_lon ELSE last_lon END,"
+    "  security_tags = excluded.security_tags, channels = excluded.channels,"
+    "  frequencies = excluded.frequencies, sources = excluded.sources,"
+    "  extra = CASE WHEN excluded.extra = '' THEN extra ELSE excluded.extra END,"
+    "  network_extra = CASE WHEN excluded.network_extra = '' THEN network_extra ELSE excluded.network_extra END,"
+    "  vendor = CASE WHEN vendor = '' OR vendor = 'Unknown OUI' THEN excluded.vendor ELSE vendor END,"
+    "  oui = CASE WHEN oui = '' THEN excluded.oui ELSE oui END";
+
+static void db_upsert_stmts_free(DbUpsertStmts *s) {
+    if (s->select) sqlite3_finalize(s->select);
+    if (s->upsert) sqlite3_finalize(s->upsert);
+    s->select = s->upsert = NULL;
+}
+
+static gboolean db_upsert_stmts_init(sqlite3 *db, DbUpsertStmts *s, gchar **error) {
+    s->select = s->upsert = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT security_tags, channels, frequencies, sources, extra, network_extra FROM networks WHERE bssid=? AND ssid=?",
+            -1, &s->select, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, DB_UPSERT_SQL, -1, &s->upsert, NULL) != SQLITE_OK) {
+        db_set_error(error, "prepare network upsert: %s", sqlite3_errmsg(db));
+        db_upsert_stmts_free(s);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void db_upsert_entry(sqlite3 *db, DbUpsertStmts *stmts, NetworkEntry *e) {
+    (void)db;
     gchar *stored_tags = NULL, *stored_chans = NULL, *stored_freqs = NULL, *stored_srcs = NULL, *stored_extra = NULL, *stored_net_extra = NULL;
-    sqlite3_stmt *sel = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT security_tags, channels, frequencies, sources, extra, network_extra FROM networks WHERE bssid=? AND ssid=?", -1, &sel, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(sel, 1, e->bssid, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(sel, 2, e->ssid, -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(sel) == SQLITE_ROW) {
-            stored_tags = g_strdup((const gchar *)sqlite3_column_text(sel, 0) ?: "");
-            stored_chans = g_strdup((const gchar *)sqlite3_column_text(sel, 1) ?: "");
-            stored_freqs = g_strdup((const gchar *)sqlite3_column_text(sel, 2) ?: "");
-            stored_srcs = g_strdup((const gchar *)sqlite3_column_text(sel, 3) ?: "");
-            stored_extra = g_strdup((const gchar *)sqlite3_column_text(sel, 4) ?: "");
-            stored_net_extra = g_strdup((const gchar *)sqlite3_column_text(sel, 5) ?: "");
-        }
-        sqlite3_finalize(sel);
+    sqlite3_stmt *sel = stmts->select;
+    sqlite3_reset(sel);
+    sqlite3_clear_bindings(sel);
+    sqlite3_bind_text(sel, 1, e->bssid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(sel, 2, e->ssid, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(sel) == SQLITE_ROW) {
+        stored_tags = g_strdup((const gchar *)sqlite3_column_text(sel, 0) ?: "");
+        stored_chans = g_strdup((const gchar *)sqlite3_column_text(sel, 1) ?: "");
+        stored_freqs = g_strdup((const gchar *)sqlite3_column_text(sel, 2) ?: "");
+        stored_srcs = g_strdup((const gchar *)sqlite3_column_text(sel, 3) ?: "");
+        stored_extra = g_strdup((const gchar *)sqlite3_column_text(sel, 4) ?: "");
+        stored_net_extra = g_strdup((const gchar *)sqlite3_column_text(sel, 5) ?: "");
     }
     gchar *tags = db_merge_list(stored_tags ? stored_tags : "", " + ", e->tags, cmp_strp);
     gchar *srcs = db_merge_list(stored_srcs ? stored_srcs : "", " | ", e->sources, cmp_strp);
@@ -505,35 +556,9 @@ static void db_upsert_entry(sqlite3 *db, NetworkEntry *e) {
     gchar *net_extra = db_merge_lines(stored_net_extra ? stored_net_extra : "", db_network_extra(e));
     g_free(stored_tags); g_free(stored_chans); g_free(stored_freqs); g_free(stored_srcs); g_free(stored_extra); g_free(stored_net_extra);
 
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db,
-            "INSERT INTO networks (bssid, ssid, oui, vendor, security_tags, channels, frequencies, sources, extra, network_extra,"
-            " obs_count, signal_min, signal_max, signal_sum, signal_samples, signal_avg, first_seen, last_seen,"
-            " first_lat, first_lon, last_lat, last_lon)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(bssid, ssid) DO UPDATE SET"
-            "  obs_count = obs_count + excluded.obs_count,"
-            "  signal_sum = signal_sum + excluded.signal_sum,"
-            "  signal_samples = signal_samples + excluded.signal_samples,"
-            "  signal_min = MIN(COALESCE(signal_min, excluded.signal_min), COALESCE(excluded.signal_min, signal_min)),"
-            "  signal_max = MAX(COALESCE(signal_max, excluded.signal_max), COALESCE(excluded.signal_max, signal_max)),"
-            "  signal_avg = (signal_sum + excluded.signal_sum) / NULLIF(signal_samples + excluded.signal_samples, 0),"
-            "  first_seen = MIN(COALESCE(first_seen, excluded.first_seen), COALESCE(excluded.first_seen, first_seen)),"
-            "  last_seen = MAX(COALESCE(last_seen, excluded.last_seen), COALESCE(excluded.last_seen, last_seen)),"
-            "  first_lat = CASE WHEN excluded.first_seen < COALESCE(first_seen, excluded.first_seen) THEN excluded.first_lat ELSE first_lat END,"
-            "  first_lon = CASE WHEN excluded.first_seen < COALESCE(first_seen, excluded.first_seen) THEN excluded.first_lon ELSE first_lon END,"
-            "  last_lat = CASE WHEN excluded.last_seen > COALESCE(last_seen, excluded.last_seen) THEN excluded.last_lat ELSE last_lat END,"
-            "  last_lon = CASE WHEN excluded.last_seen > COALESCE(last_seen, excluded.last_seen) THEN excluded.last_lon ELSE last_lon END,"
-            "  security_tags = excluded.security_tags, channels = excluded.channels,"
-            "  frequencies = excluded.frequencies, sources = excluded.sources,"
-            "  extra = CASE WHEN excluded.extra = '' THEN extra ELSE excluded.extra END,"
-            "  network_extra = CASE WHEN excluded.network_extra = '' THEN network_extra ELSE excluded.network_extra END,"
-            "  vendor = CASE WHEN vendor = '' OR vendor = 'Unknown OUI' THEN excluded.vendor ELSE vendor END,"
-            "  oui = CASE WHEN oui = '' THEN excluded.oui ELSE oui END",
-            -1, &st, NULL) != SQLITE_OK) {
-        g_free(tags); g_free(srcs); g_free(chans); g_free(freqs);
-        return;
-    }
+    sqlite3_stmt *st = stmts->upsert;
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
     sqlite3_bind_text(st, 1, e->bssid, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, e->ssid, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 3, e->oui, -1, SQLITE_TRANSIENT);
@@ -557,7 +582,6 @@ static void db_upsert_entry(sqlite3 *db, NetworkEntry *e) {
     if (e->has_last_loc) { sqlite3_bind_double(st, 21, e->last_lat); sqlite3_bind_double(st, 22, e->last_lon); }
     else { sqlite3_bind_null(st, 21); sqlite3_bind_null(st, 22); }
     sqlite3_step(st);
-    sqlite3_finalize(st);
     g_free(tags); g_free(srcs); g_free(chans); g_free(freqs); g_free(extra); g_free(net_extra);
 }
 
@@ -733,6 +757,13 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
         sqlite3_close(db);
         return FALSE;
     }
+    DbUpsertStmts stmts;
+    if (!db_upsert_stmts_init(db, &stmts, error)) {
+        sqlite3_finalize(led);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        return FALSE;
+    }
     GHashTable *fresh = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, temp_net_free);
     /* per-(bssid,ssid) extra blob merged from record extras */
     GHashTable *extras = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -789,9 +820,10 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
             g_free(key);
             e->extra = ex ? g_strdup(ex) : NULL;
         }
-        db_upsert_entry(db, e);
+        db_upsert_entry(db, &stmts, e);
         network_entry_free(e);
     }
+    db_upsert_stmts_free(&stmts);
     g_hash_table_destroy(fresh);
     g_hash_table_destroy(extras);
 
