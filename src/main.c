@@ -1779,7 +1779,15 @@ static gchar *capture_csv;
 static guint capture_timer;
 static GtkWidget *capture_button;
 static GtkWidget *capture_spin;       /* seconds between scans, 0 = back to back */
+static GtkWidget *capture_count;      /* number of scans, 0 = until Stop */
+static GtkWidget *capture_iface;      /* wireless interface */
+static GtkWidget *capture_dir;        /* output folder */
 static GFileMonitor *capture_monitor; /* auto-import when the CSV grows */
+
+static void capture_lock(gboolean running) {
+    GtkWidget *w[] = { capture_spin, capture_count, capture_iface, capture_dir };
+    for (guint i = 0; i < G_N_ELEMENTS(w); i++) gtk_widget_set_sensitive(w[i], !running);
+}
 
 static void capture_load(App *app) {
     gchar *text = NULL;
@@ -1810,7 +1818,7 @@ static void capture_done(GObject *src, GAsyncResult *res, gpointer data) {
     if (capture_timer) { g_source_remove(capture_timer); capture_timer = 0; }
     g_clear_object(&capture_monitor);
     capture_load(app);
-    gtk_widget_set_sensitive(capture_spin, TRUE);
+    capture_lock(FALSE);
     gtk_button_set_label(GTK_BUTTON(capture_button), "Record");
     gtk_widget_set_sensitive(capture_button, TRUE);
     if (ok) set_status(app, "Capture saved: %s", capture_csv);
@@ -1830,21 +1838,28 @@ static void on_capture_clicked(GtkButton *button, gpointer data) {
     gchar *exe = g_file_read_link("/proc/self/exe", NULL);
     gchar *base = g_path_get_dirname(exe ? exe : ".");
     gchar *script = g_build_filename(base, "tools", "wifi2csv.sh", NULL);
-    gchar *dir = g_build_filename(g_get_home_dir(), "tmp", "WLAN_wardriving", NULL);
-    g_mkdir_with_parents(dir, 0755);
+    gchar *dir = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(capture_dir));
+    gchar *iface = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(capture_iface));
+    if (!dir || !iface) {
+        set_status(app, "%s", dir ? "No wireless interface found" : "Choose an output folder");
+        g_free(exe); g_free(base); g_free(script); g_free(dir); g_free(iface);
+        return;
+    }
     GDateTime *now = g_date_time_new_now_local();
     gchar *name = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S_WLAN.csv");
     g_free(capture_csv);
     capture_csv = g_build_filename(dir, name, NULL);
     gchar *interval = g_strdup_printf("%d",
         gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(capture_spin)));
+    gchar *count = g_strdup_printf("%d",
+        gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(capture_count)));
     GError *error = NULL;
     capture_proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, &error,
-        "pkexec", "/bin/bash", script, interval, capture_csv, "0", "stdin-stop", NULL);
+        "pkexec", "/bin/bash", script, interval, capture_csv, count, "stdin-stop", iface, NULL);
     if (capture_proc) {
         gtk_button_set_label(button, "Stop");
         set_status(app, "Recording to %s", capture_csv);
-        gtk_widget_set_sensitive(capture_spin, FALSE);
+        capture_lock(TRUE);
         GFile *csv = g_file_new_for_path(capture_csv);
         capture_monitor = g_file_monitor_file(csv, G_FILE_MONITOR_NONE, NULL, NULL);
         if (capture_monitor)
@@ -1857,6 +1872,7 @@ static void on_capture_clicked(GtkButton *button, gpointer data) {
     }
     g_date_time_unref(now);
     g_free(exe); g_free(base); g_free(script); g_free(dir); g_free(name); g_free(interval);
+    g_free(count); g_free(iface);
 }
 
 static void on_import_clicked(GtkButton *button, gpointer data) {
@@ -2928,13 +2944,6 @@ static void build_ui(App *app) {
     GtkWidget *import_button = gtk_button_new_with_label("Import");
     g_signal_connect(import_button, "clicked", G_CALLBACK(on_import_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), import_button);
-    capture_button = gtk_button_new_with_label("Record");
-    g_signal_connect(capture_button, "clicked", G_CALLBACK(on_capture_clicked), app);
-    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), capture_button);
-    capture_spin = gtk_spin_button_new_with_range(0, 3600, 1);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(capture_spin), 20);
-    gtk_widget_set_tooltip_text(capture_spin, "Seconds to wait between scans (0 = back to back)");
-    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), capture_spin);
 
     GtkWidget *sample_button = gtk_button_new_with_label("Sample");
     g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);
@@ -3003,6 +3012,38 @@ static void build_ui(App *app) {
     gtk_widget_set_tooltip_text(reset, "Clear all filters");
     g_signal_connect(reset, "clicked", G_CALLBACK(on_reset_filters), app);
     gtk_box_pack_start(GTK_BOX(filter_row), reset, FALSE, FALSE, 0);
+    GtkWidget *capture_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    capture_button = gtk_button_new_with_label("Record");
+    g_signal_connect(capture_button, "clicked", G_CALLBACK(on_capture_clicked), app);
+    gtk_box_pack_start(GTK_BOX(capture_row), capture_button, FALSE, FALSE, 0);
+
+    capture_iface = gtk_combo_box_text_new();
+    GDir *sysdir = g_dir_open("/sys/class/net", 0, NULL);
+    for (const gchar *n; sysdir && (n = g_dir_read_name(sysdir));) {
+        gchar *wl = g_build_filename("/sys/class/net", n, "wireless", NULL);
+        if (g_file_test(wl, G_FILE_TEST_IS_DIR))
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(capture_iface), n);
+        g_free(wl);
+    }
+    if (sysdir) g_dir_close(sysdir);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(capture_iface), 0);
+    capture_spin = gtk_spin_button_new_with_range(0, 3600, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(capture_spin), 20);
+    gtk_widget_set_tooltip_text(capture_spin, "Seconds to wait between scans (0 = back to back)");
+    capture_count = gtk_spin_button_new_with_range(0, 100000, 1);
+    gtk_widget_set_tooltip_text(capture_count, "Number of scans (0 = until Stop)");
+    capture_dir = gtk_file_chooser_button_new("Output folder", GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER);
+    gchar *out_dir = g_build_filename(g_get_home_dir(), "tmp", "WLAN_wardriving", NULL);
+    g_mkdir_with_parents(out_dir, 0755);
+    gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(capture_dir), out_dir);
+    g_free(out_dir);
+    const gchar *labels[] = { "Interface", "Pause (s)", "Scans", "Save to" };
+    GtkWidget *fields[] = { capture_iface, capture_spin, capture_count, capture_dir };
+    for (guint i = 0; i < G_N_ELEMENTS(fields); i++) {
+        gtk_box_pack_start(GTK_BOX(capture_row), gtk_label_new(labels[i]), FALSE, FALSE, 4);
+        gtk_box_pack_start(GTK_BOX(capture_row), fields[i], i == 3, i == 3, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(filters), capture_row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(filters), filter_row, FALSE, FALSE, 0);
 
     GtkWidget *filter_options = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);

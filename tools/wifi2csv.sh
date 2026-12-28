@@ -14,6 +14,7 @@ export LC_ALL=C
 if (( EUID != 0 )); then exec sudo bash "$0" "$@"; fi
 command -v iw >/dev/null || { echo "нет iw: sudo apt install iw" >&2; exit 1; }
 INTERVAL="${1:-12}"; OUT="${2:-}"; COUNT="${3:-0}"
+[[ -n "${5:-}" ]] && IFACE="$5"  # the GUI passes it: pkexec drops the environment
 IFACE="${IFACE:-$(iw dev | awk '$1=="Interface"{print $2; exit}')}"
 [[ -n "$IFACE" ]] || { echo "Wi-Fi интерфейс не найден" >&2; exit 1; }
 # pid-файл привязан к интерфейсу (имя CSV теперь каждый раз новое)
