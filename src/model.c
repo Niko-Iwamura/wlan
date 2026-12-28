@@ -564,6 +564,28 @@ static gchar *record_extra(JsonObject *o) {
     return g_string_free(values, FALSE);
 }
 
+/* undo iw's \xHH SSID escaping; NULL = keep the escaped text */
+static gchar *decode_iw_ssid(const gchar *s) {
+    GString *out = g_string_new("");
+    gboolean only_nul = TRUE;
+    for (const gchar *p = s; *p;) {
+        if (p[0] == '\\' && p[1] == 'x' && g_ascii_isxdigit(p[2]) && g_ascii_isxdigit(p[3])) {
+            gchar c = (gchar)(g_ascii_xdigit_value(p[2]) * 16 + g_ascii_xdigit_value(p[3]));
+            if (c) only_nul = FALSE;
+            g_string_append_c(out, c);
+            p += 4;
+        } else {
+            only_nul = FALSE;
+            g_string_append_c(out, *p++);
+        }
+    }
+    if (only_nul) { g_string_assign(out, "<hidden SSID>"); return g_string_free(out, FALSE); }
+    gboolean ok = g_utf8_validate(out->str, out->len, NULL); /* also rejects NUL */
+    for (const gchar *p = out->str; ok && *p; p = g_utf8_next_char(p))
+        if (g_unichar_iscntrl(g_utf8_get_char(p))) ok = FALSE;
+    return g_string_free(out, !ok);
+}
+
 static WifiRecord *record_from_object(JsonObject *o, const gchar *source, guint row_index) {
     WifiRecord *r = record_new();
 
@@ -572,6 +594,10 @@ static WifiRecord *record_from_object(JsonObject *o, const gchar *source, guint 
     if (!*ssid) { g_free(ssid); ssid = obj_string(o, "network"); }
     if (!*ssid) { g_free(ssid); ssid = obj_string(o, "name"); }
     if (!*ssid) { g_free(ssid); ssid = g_strdup("<hidden SSID>"); }
+    if (obj_has(o, "bw_mhz") && obj_has(o, "phy")) { /* wifi2csv capture */
+        gchar *decoded = decode_iw_ssid(ssid);
+        if (decoded) { g_free(ssid); ssid = decoded; }
+    }
     r->ssid = ssid;
 
     gchar *bssid = obj_string(o, "BSSID");
