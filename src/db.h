@@ -22,6 +22,7 @@ typedef struct {
     gchar *channels;         /* "1 6 11" */
     gchar *frequencies;      /* "2412 2437 5745" */
     gchar *sources;          /* "file.json | other.zip" */
+    gchar *extra;            /* merged "key: value" lines from rich captures */
     guint obs_count;
     gboolean has_signal;
     gdouble signal_min;

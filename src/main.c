@@ -1875,6 +1875,147 @@ static void on_capture_clicked(GtkButton *button, gpointer data) {
     g_free(count); g_free(iface);
 }
 
+/* ---------- bulk import screen ---------- */
+enum { BULK_ON, BULK_PATH, BULK_RESULT, BULK_COLS };
+
+static void bulk_add(GtkListStore *store, const gchar *path) {
+    GtkTreeModel *m = GTK_TREE_MODEL(store);
+    GtkTreeIter it;
+    for (gboolean ok = gtk_tree_model_get_iter_first(m, &it); ok; ok = gtk_tree_model_iter_next(m, &it)) {
+        gchar *have = NULL;
+        gtk_tree_model_get(m, &it, BULK_PATH, &have, -1);
+        gboolean same = g_strcmp0(have, path) == 0;
+        g_free(have);
+        if (same) return;
+    }
+    gtk_list_store_insert_with_values(store, NULL, -1, BULK_ON, TRUE, BULK_PATH, path, BULK_RESULT, "", -1);
+}
+
+static gboolean bulk_supported(const gchar *name) {
+    static const gchar *ext[] = { ".csv", ".json", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz" };
+    if (g_ascii_strcasecmp(name, "Metadata.csv") == 0) return FALSE;
+    gchar *low = g_ascii_strdown(name, -1);
+    gboolean ok = FALSE;
+    for (guint i = 0; i < G_N_ELEMENTS(ext); i++) ok = ok || g_str_has_suffix(low, ext[i]);
+    g_free(low);
+    return ok;
+}
+
+static void bulk_choose(GtkWindow *parent, GtkListStore *store, gboolean folder) {
+    GtkWidget *d = gtk_file_chooser_dialog_new(folder ? "Add a folder" : "Add files", parent,
+        folder ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
+        "Cancel", GTK_RESPONSE_CANCEL, "Add", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(d), TRUE);
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
+        GSList *picked = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(d));
+        for (GSList *p = picked; p; p = p->next) {
+            if (!folder) { bulk_add(store, p->data); continue; }
+            GDir *dir = g_dir_open(p->data, 0, NULL);
+            GList *names = NULL;
+            for (const gchar *n; dir && (n = g_dir_read_name(dir));)
+                if (bulk_supported(n)) names = g_list_prepend(names, g_build_filename(p->data, n, NULL));
+            if (dir) g_dir_close(dir);
+            names = g_list_sort(names, (GCompareFunc)g_strcmp0);
+            for (GList *l = names; l; l = l->next) bulk_add(store, l->data);
+            g_list_free_full(names, g_free);
+        }
+        g_slist_free_full(picked, g_free);
+    }
+    gtk_widget_destroy(d);
+}
+
+static void bulk_toggled(GtkCellRendererToggle *cell, gchar *row, gpointer data) {
+    (void)cell;
+    GtkTreeIter it;
+    gboolean on;
+    if (!gtk_tree_model_get_iter_from_string(data, &it, row)) return;
+    gtk_tree_model_get(data, &it, BULK_ON, &on, -1);
+    gtk_list_store_set(data, &it, BULK_ON, !on, -1);
+}
+
+static void bulk_run(App *app, GtkWidget *dialog, GtkListStore *store) {
+    GtkTreeModel *m = GTK_TREE_MODEL(store);
+    GtkTreeIter it;
+    guint done = 0, failed = 0;
+    gtk_widget_set_sensitive(dialog, FALSE);
+    for (gboolean ok = gtk_tree_model_get_iter_first(m, &it); ok; ok = gtk_tree_model_iter_next(m, &it)) {
+        gboolean on;
+        gchar *path = NULL;
+        gtk_tree_model_get(m, &it, BULK_ON, &on, BULK_PATH, &path, -1);
+        if (!on) { g_free(path); continue; }
+        gtk_list_store_set(store, &it, BULK_RESULT, "Importing…", -1);
+        while (gtk_events_pending()) gtk_main_iteration();
+
+        drop_sample_if_only(app, path);
+        guint before = app->ds->records->len, dup = app->ds->duplicate_records;
+        GError *error = NULL;
+        gchar *result;
+        if (!dataset_import_file(app->ds, path, &error)) {
+            result = g_strdup_printf("Failed: %s", error ? error->message : "unknown error");
+            g_clear_error(&error);
+            failed++;
+        } else {
+            result = g_strdup_printf("%u added, %u duplicates", app->ds->records->len - before,
+                                     app->ds->duplicate_records - dup);
+            done++;
+            if (app->db_path && app->ds->records->len > before) {
+                Dataset *delta = dataset_slice_new(app->ds, before);
+                gchar *db_error = NULL;
+                if (!wifi_db_upsert_dataset(app->db_path, delta, &db_error)) {
+                    gchar *full = g_strdup_printf("%s (DB: %s)", result, db_error ? db_error : "error");
+                    g_free(result);
+                    result = full;
+                }
+                g_free(db_error);
+                dataset_free(delta);
+            }
+        }
+        /* a finished row is unticked so a second Import does not repeat it */
+        gtk_list_store_set(store, &it, BULK_ON, FALSE, BULK_RESULT, result, -1);
+        g_free(result);
+        g_free(path);
+    }
+    rebuild_all(app);
+    update_inspector(app);
+    set_status(app, "Bulk import: %u files imported, %u failed", done, failed);
+    gtk_widget_set_sensitive(dialog, TRUE);
+}
+
+static void on_bulk_clicked(GtkButton *button, gpointer data) {
+    (void)button;
+    App *app = data;
+    GtkWidget *dialog = gtk_dialog_new_with_buttons("Bulk import", GTK_WINDOW(app->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "Add files…", 1, "Add folder…", 2, "Import selected", GTK_RESPONSE_APPLY,
+        "Close", GTK_RESPONSE_CLOSE, NULL);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 900, 500);
+    GtkListStore *store = gtk_list_store_new(BULK_COLS, G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_STRING);
+    GtkWidget *view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
+    GtkCellRenderer *toggle = gtk_cell_renderer_toggle_new();
+    g_signal_connect(toggle, "toggled", G_CALLBACK(bulk_toggled), store);
+    gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(view), -1, "", toggle, "active", BULK_ON, NULL);
+    const gchar *titles[] = { "File", "Result" };
+    for (guint i = 0; i < 2; i++) {
+        GtkCellRenderer *text = gtk_cell_renderer_text_new();
+        g_object_set(text, "ellipsize", i ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_START, NULL);
+        GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(titles[i], text,
+            "text", i ? BULK_RESULT : BULK_PATH, NULL);
+        gtk_tree_view_column_set_expand(col, TRUE);
+        gtk_tree_view_column_set_resizable(col, TRUE);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(view), col);
+    }
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_container_add(GTK_CONTAINER(scroll), view);
+    gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), scroll, TRUE, TRUE, 0);
+    gtk_widget_show_all(dialog);
+    for (gint r; (r = gtk_dialog_run(GTK_DIALOG(dialog))) > 0 || r == GTK_RESPONSE_APPLY;) {
+        if (r == GTK_RESPONSE_APPLY) bulk_run(app, dialog, store);
+        else bulk_choose(GTK_WINDOW(dialog), store, r == 2);
+    }
+    gtk_widget_destroy(dialog);
+    g_object_unref(store);
+}
+
 static void on_import_clicked(GtkButton *button, gpointer data) {
     (void)button;
     App *app = data;
@@ -2944,6 +3085,9 @@ static void build_ui(App *app) {
     GtkWidget *import_button = gtk_button_new_with_label("Import");
     g_signal_connect(import_button, "clicked", G_CALLBACK(on_import_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), import_button);
+    GtkWidget *bulk_button = gtk_button_new_with_label("Bulk import");
+    g_signal_connect(bulk_button, "clicked", G_CALLBACK(on_bulk_clicked), app);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), bulk_button);
 
     GtkWidget *sample_button = gtk_button_new_with_label("Sample");
     g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);

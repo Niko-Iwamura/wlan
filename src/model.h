@@ -78,6 +78,8 @@ typedef struct {
     GArray *frequencies;      /* gint */
     GPtrArray *tags;          /* gchar* */
     GPtrArray *sources;       /* gchar* */
+    GPtrArray *extra_lines;   /* unique "key: value" lines merged from records */
+    gchar *extra;             /* joined extra_lines, ready for DB */
     gboolean has_first_loc;
     gdouble first_lat, first_lon;
     gboolean has_last_loc;

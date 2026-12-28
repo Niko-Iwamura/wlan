@@ -287,6 +287,8 @@ void network_entry_free(gpointer p) {
     g_array_free(e->frequencies, TRUE);
     g_ptr_array_free(e->tags, TRUE);
     g_ptr_array_free(e->sources, TRUE);
+    if (e->extra_lines) g_ptr_array_free(e->extra_lines, TRUE);
+    g_free(e->extra);
     g_free(e);
 }
 
@@ -306,6 +308,24 @@ static void network_entry_add_int(GArray *arr, gint value) {
     for (guint i = 0; i < arr->len; i++)
         if (g_array_index(arr, gint, i) == value) return;
     g_array_append_val(arr, value);
+}
+
+/* Merge the record's extra blob ("key: value\n" lines) into the network,
+ * keeping unique non-empty lines so a BSSID seen many times carries one copy. */
+static void network_entry_add_extra(NetworkEntry *e, const gchar *extra) {
+    if (!extra || !*extra) return;
+    if (!e->extra_lines) e->extra_lines = g_ptr_array_new_with_free_func(g_free);
+    gchar **lines = g_strsplit(extra, "\n", -1);
+    for (guint i = 0; lines[i]; i++) {
+        gchar *line = g_strdup(lines[i]);
+        g_strstrip(line);
+        if (!*line) { g_free(line); continue; }
+        gboolean dup = FALSE;
+        for (guint j = 0; j < e->extra_lines->len; j++)
+            if (g_strcmp0(g_ptr_array_index(e->extra_lines, j), line) == 0) { dup = TRUE; break; }
+        if (!dup) g_ptr_array_add(e->extra_lines, line); else g_free(line);
+    }
+    g_strfreev(lines);
 }
 
 gboolean record_has_annotation(WifiRecord *r) {
@@ -1292,6 +1312,8 @@ static NetworkEntry *network_get_or_create(Dataset *ds, WifiRecord *r) {
         e->frequencies = g_array_new(FALSE, FALSE, sizeof(gint));
         e->tags = g_ptr_array_new_with_free_func(g_free);
         e->sources = g_ptr_array_new_with_free_func(g_free);
+        e->extra_lines = NULL;
+        e->extra = NULL;
         g_hash_table_insert(ds->networks, g_strdup(key), e);
     }
     g_free(key);
@@ -1327,12 +1349,29 @@ static void network_upsert_record(Dataset *ds, WifiRecord *r) {
     for (guint i = 0; i < r->tags->len; i++)
         network_entry_add_tag(e, g_ptr_array_index(r->tags, i));
     network_entry_add_source(e, r->source_file);
+    network_entry_add_extra(e, r->extra);
 }
 
 void dataset_build_networks(Dataset *ds) {
     g_hash_table_remove_all(ds->networks);
     for (guint i = 0; i < ds->records->len; i++)
         network_upsert_record(ds, g_ptr_array_index(ds->records, i));
+    /* materialise each network's merged extra blob */
+    GHashTableIter it; gpointer v;
+    g_hash_table_iter_init(&it, ds->networks);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        NetworkEntry *e = v;
+        g_free(e->extra);
+        e->extra = NULL;
+        if (e->extra_lines && e->extra_lines->len) {
+            GString *s = g_string_new("");
+            for (guint i = 0; i < e->extra_lines->len; i++) {
+                if (i) g_string_append_c(s, '\n');
+                g_string_append(s, g_ptr_array_index(e->extra_lines, i));
+            }
+            e->extra = g_string_free(s, FALSE);
+        }
+    }
 }
 
 static gint network_compare(gconstpointer a, gconstpointer b) {
