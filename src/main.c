@@ -1773,6 +1773,75 @@ static void import_path(App *app, const gchar *path) {
     g_free(extra);
 }
 
+/* ---------- live capture (tools/wifi2csv.sh through pkexec) ---------- */
+#define CAPTURE_INTERVAL_S 20
+static GSubprocess *capture_proc;
+static gchar *capture_csv;
+static guint capture_timer;
+static GtkWidget *capture_button;
+
+static void capture_load(App *app) {
+    gchar *text = NULL;
+    if (capture_csv && g_file_get_contents(capture_csv, &text, NULL, NULL)) {
+        const gchar *nl = strchr(text, '\n');
+        if (nl && nl[1]) import_path(app, capture_csv); /* more than the header */
+    }
+    g_free(text);
+}
+
+static gboolean capture_tick(gpointer data) {
+    capture_load(data);
+    return G_SOURCE_CONTINUE;
+}
+
+static void capture_done(GObject *src, GAsyncResult *res, gpointer data) {
+    App *app = data;
+    GError *error = NULL;
+    gboolean ok = g_subprocess_wait_check_finish(G_SUBPROCESS(src), res, &error);
+    if (capture_timer) { g_source_remove(capture_timer); capture_timer = 0; }
+    capture_load(app);
+    gtk_button_set_label(GTK_BUTTON(capture_button), "Record");
+    gtk_widget_set_sensitive(capture_button, TRUE);
+    if (ok) set_status(app, "Capture saved: %s", capture_csv);
+    else set_status(app, "Capture failed: %s", error->message);
+    g_clear_error(&error);
+    g_clear_object(&capture_proc);
+}
+
+static void on_capture_clicked(GtkButton *button, gpointer data) {
+    App *app = data;
+    if (capture_proc) { /* closing stdin asks the script to stop */
+        g_output_stream_close(g_subprocess_get_stdin_pipe(capture_proc), NULL, NULL);
+        gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+        set_status(app, "Stopping capture…");
+        return;
+    }
+    gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+    gchar *base = g_path_get_dirname(exe ? exe : ".");
+    gchar *script = g_build_filename(base, "tools", "wifi2csv.sh", NULL);
+    gchar *dir = g_build_filename(g_get_home_dir(), "tmp", "WLAN_wardriving", NULL);
+    g_mkdir_with_parents(dir, 0755);
+    GDateTime *now = g_date_time_new_now_local();
+    gchar *name = g_date_time_format(now, "%Y-%m-%d_%H-%M-%S_WLAN.csv");
+    g_free(capture_csv);
+    capture_csv = g_build_filename(dir, name, NULL);
+    gchar *interval = g_strdup_printf("%d", CAPTURE_INTERVAL_S);
+    GError *error = NULL;
+    capture_proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, &error,
+        "pkexec", "/bin/bash", script, interval, capture_csv, "0", "stdin-stop", NULL);
+    if (capture_proc) {
+        gtk_button_set_label(button, "Stop");
+        set_status(app, "Recording to %s", capture_csv);
+        capture_timer = g_timeout_add_seconds(CAPTURE_INTERVAL_S, capture_tick, app);
+        g_subprocess_wait_check_async(capture_proc, NULL, capture_done, app);
+    } else {
+        set_status(app, "Capture failed: %s", error->message);
+        g_clear_error(&error);
+    }
+    g_date_time_unref(now);
+    g_free(exe); g_free(base); g_free(script); g_free(dir); g_free(name); g_free(interval);
+}
+
 static void on_import_clicked(GtkButton *button, gpointer data) {
     (void)button;
     App *app = data;
@@ -2842,6 +2911,9 @@ static void build_ui(App *app) {
     GtkWidget *import_button = gtk_button_new_with_label("Import");
     g_signal_connect(import_button, "clicked", G_CALLBACK(on_import_clicked), app);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), import_button);
+    capture_button = gtk_button_new_with_label("Record");
+    g_signal_connect(capture_button, "clicked", G_CALLBACK(on_capture_clicked), app);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), capture_button);
 
     GtkWidget *sample_button = gtk_button_new_with_label("Sample");
     g_signal_connect(sample_button, "clicked", G_CALLBACK(on_sample_clicked), app);
