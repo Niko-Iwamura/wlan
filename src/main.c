@@ -90,6 +90,11 @@ typedef struct {
     GtkListStore *store_ssid;
     GtkListStore *store_bssid;
     GtkListStore *store_network;
+    guint network_load_source;
+    guint db_filter_source;
+    gboolean network_sort_suspended;
+    gint network_sort_id;
+    GtkSortType network_sort_order;
 
     GtkWidget *stat_value[5];
     GtkWidget *stat_sub[5];
@@ -135,6 +140,16 @@ typedef struct {
 
     gchar *snapshot_path;
 } App;
+
+typedef struct {
+    App *app;
+    WifiDbNetworkReader *reader;
+    guint loaded;
+    guint observations;
+    guint vendors;
+    guint gps;
+    gboolean eof;
+} DbNetworkLoad;
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -217,9 +232,16 @@ static void set_visible(GtkWidget *widget, gboolean visible) {
     gtk_widget_set_visible(widget, visible);
 }
 
+static void cancel_db_network_load(App *app);
+
 static void on_destroy(GtkWidget *widget, gpointer data) {
     (void)widget;
-    (void)data;
+    App *app = data;
+    if (app->db_filter_source) {
+        g_source_remove(app->db_filter_source);
+        app->db_filter_source = 0;
+    }
+    cancel_db_network_load(app);
     gtk_main_quit();
 }
 
@@ -469,9 +491,131 @@ static void rebuild_groups(App *app, gboolean by_bssid) {
 static void rebuild_all(App *app);
 static void rebuild_networks(App *app);
 
+static gboolean db_row_matches(App *app, const gchar *ssid, const gchar *bssid,
+                               const gchar *vendor, const gchar *tags,
+                               guint obs, gboolean has_loc);
+
+static void restore_network_sort(App *app) {
+    if (!app->network_sort_suspended || !app->tree_network) return;
+    GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(app->tree_network));
+    gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
+                                         app->network_sort_id,
+                                         app->network_sort_order);
+    app->network_sort_suspended = FALSE;
+}
+
+static void cancel_db_network_load(App *app) {
+    if (!app->network_load_source) return;
+    DbNetworkLoad *load = g_object_get_data(G_OBJECT(app->window), "db-network-load");
+    g_source_remove(app->network_load_source);
+    app->network_load_source = 0;
+    g_object_set_data(G_OBJECT(app->window), "db-network-load", NULL);
+    if (load) {
+        wifi_db_network_reader_close(load->reader);
+        g_free(load);
+    }
+    restore_network_sort(app);
+}
+
+static void append_db_network_row(App *app, DbNetwork *n) {
+    gchar *range = n->has_signal
+        ? g_strdup_printf("%g … %g (avg %.1f)", n->signal_min, n->signal_max, n->signal_avg)
+        : g_strdup("—");
+    gchar *tags = n->security_tags && *n->security_tags ? g_strdup(n->security_tags) : g_strdup("—");
+    gchar *fpos = n->has_first_loc ? g_strdup_printf("%.5f, %.5f", n->first_lat, n->first_lon) : g_strdup("—");
+    gchar *lpos = n->has_last_loc ? g_strdup_printf("%.5f, %.5f", n->last_lat, n->last_lon) : g_strdup("—");
+    gchar *extra_one = n->extra && *n->extra ? g_strdup(n->extra) : g_strdup("—");
+    gchar *bw = extra_lookup(n->network_extra, "bw_mhz");
+    gchar *phy = extra_lookup(n->network_extra, "phy");
+    gchar *country = extra_lookup(n->network_extra, "country");
+    gchar *wps = extra_lookup(n->network_extra, "wps_manufacturer");
+    gchar *wpsm = extra_lookup(n->network_extra, "wps_model");
+    gchar *wps_text = wps && wpsm && *wps && *wpsm ? g_strdup_printf("%s %s", wps, wpsm)
+        : (wps && *wps ? g_strdup(wps) : (wpsm && *wpsm ? g_strdup(wpsm) : NULL));
+    GtkTreeIter iter;
+    gtk_list_store_append(app->store_network, &iter);
+    gtk_list_store_set(app->store_network, &iter,
+                       NET_BSSID, n->bssid,
+                       NET_SSID, *n->ssid ? n->ssid : "<hidden SSID>",
+                       NET_OBS, n->obs_count,
+                       NET_RANGE, range,
+                       NET_CHANNELS, *n->channels ? n->channels : "—",
+                       NET_TAGS, tags,
+                       NET_FIRST, n->first_seen_text && *n->first_seen_text ? n->first_seen_text : "—",
+                       NET_VENDOR, n->vendor,
+                       NET_FIRST_POS, fpos,
+                       NET_LAST_POS, lpos,
+                       NET_EXTRA, extra_one,
+                       NET_BW, bw && *bw ? bw : "—",
+                       NET_PHY, phy && *phy ? phy : "—",
+                       NET_COUNTRY, country && *country ? country : "—",
+                       NET_WPS, wps_text ? wps_text : "—",
+                       -1);
+    g_free(range); g_free(tags); g_free(fpos); g_free(lpos); g_free(extra_one);
+    g_free(bw); g_free(phy); g_free(country); g_free(wps); g_free(wpsm); g_free(wps_text);
+}
+
+static gboolean load_db_network_batch(gpointer data) {
+    DbNetworkLoad *load = data;
+    App *app = load->app;
+    gint64 deadline = g_get_monotonic_time() + 8000;
+    gchar *error = NULL;
+
+    while (g_get_monotonic_time() < deadline) {
+        DbNetwork *n = wifi_db_network_reader_next(load->reader, &error);
+        if (error) break;
+        if (!n) {
+            load->eof = TRUE;
+            break;
+        }
+        load->loaded++;
+        load->observations += n->obs_count;
+        if (n->vendor && *n->vendor && g_strcmp0(n->vendor, "Unknown OUI") != 0 &&
+            !g_str_has_prefix(n->vendor, "Randomized")) load->vendors++;
+        if (n->has_first_loc) load->gps++;
+        if (db_row_matches(app, n->ssid, n->bssid, n->vendor, n->security_tags,
+                           n->obs_count, n->has_first_loc)) {
+            append_db_network_row(app, n);
+        }
+        db_network_free(n);
+    }
+
+    gboolean done = error != NULL || load->eof;
+    if (error) {
+        set_status(app, "DB: %s", error);
+        g_free(error);
+    }
+    if (done) {
+        app->network_load_source = 0;
+        g_object_set_data(G_OBJECT(app->window), "db-network-load", NULL);
+        wifi_db_network_reader_close(load->reader);
+        gchar *vals[4] = { g_strdup_printf("%u", load->loaded),
+                           g_strdup_printf("%u", load->observations),
+                           g_strdup_printf("%u", load->vendors),
+                           g_strdup_printf("%u", load->gps) };
+        for (guint i = 0; i < 4; i++) {
+            if (app->db_stat[i]) gtk_label_set_text(GTK_LABEL(app->db_stat[i]), vals[i]);
+            g_free(vals[i]);
+        }
+        restore_network_sort(app);
+        g_free(load);
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean rebuild_networks_timeout(gpointer data) {
+    App *app = data;
+    app->db_filter_source = 0;
+    rebuild_networks(app);
+    return G_SOURCE_REMOVE;
+}
+
 static void on_db_filter_changed(GtkWidget *w, gpointer data) {
     (void)w;
-    rebuild_networks((App *)data);
+    App *app = data;
+    if (app->db_filter_source) g_source_remove(app->db_filter_source);
+    app->db_filter_source = g_timeout_add(180, rebuild_networks_timeout, app);
 }
 
 static gboolean db_row_matches(App *app, const gchar *ssid, const gchar *bssid,
@@ -617,61 +761,41 @@ static void on_compare_run(GtkButton *b, gpointer data) {
 }
 
 static void rebuild_networks(App *app) {
+    if (app->db_filter_source) {
+        g_source_remove(app->db_filter_source);
+        app->db_filter_source = 0;
+    }
+    cancel_db_network_load(app);
     gtk_list_store_clear(app->store_network);
     gboolean from_db = app->db_toggle &&
         gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->db_toggle));
     guint n_net = 0, n_obs = 0, n_vend = 0, n_gps = 0;
 
     if (from_db) {
-        guint count = 0;
         gchar *error = NULL;
-        GPtrArray *rows = wifi_db_load_networks(app->db_path, &count, &error);
-        if (error) { set_status(app, "DB: %s", error); g_free(error); }
-        for (guint i = 0; i < rows->len; i++) {
-            DbNetwork *n = g_ptr_array_index(rows, i);
-            n_net++; n_obs += n->obs_count;
-            if (n->vendor && *n->vendor && g_strcmp0(n->vendor, "Unknown OUI") != 0 &&
-                !g_str_has_prefix(n->vendor, "Randomized")) n_vend++;
-            if (n->has_first_loc) n_gps++;
-            if (!db_row_matches(app, n->ssid, n->bssid, n->vendor, n->security_tags,
-                                n->obs_count, n->has_first_loc)) continue;
-            gchar *range = n->has_signal
-                ? g_strdup_printf("%g … %g (avg %.1f)", n->signal_min, n->signal_max, n->signal_avg)
-                : g_strdup("—");
-            gchar *tags = n->security_tags && *n->security_tags ? g_strdup(n->security_tags) : g_strdup("—");
-            gchar *fpos = n->has_first_loc ? g_strdup_printf("%.5f, %.5f", n->first_lat, n->first_lon) : g_strdup("—");
-            gchar *lpos = n->has_last_loc ? g_strdup_printf("%.5f, %.5f", n->last_lat, n->last_lon) : g_strdup("—");
-            gchar *extra_one = n->extra && *n->extra ? g_strdup(n->extra) : g_strdup("—");
-            gchar *bw = extra_lookup(n->network_extra, "bw_mhz");
-            gchar *phy = extra_lookup(n->network_extra, "phy");
-            gchar *country = extra_lookup(n->network_extra, "country");
-            gchar *wps = extra_lookup(n->network_extra, "wps_manufacturer");
-            gchar *wpsm = extra_lookup(n->network_extra, "wps_model");
-            gchar *wps_text = wps && wpsm && *wps && *wpsm ? g_strdup_printf("%s %s", wps, wpsm)
-                : (wps && *wps ? g_strdup(wps) : (wpsm && *wpsm ? g_strdup(wpsm) : NULL));
-            GtkTreeIter iter;
-            gtk_list_store_append(app->store_network, &iter);
-            gtk_list_store_set(app->store_network, &iter,
-                               NET_BSSID, n->bssid,
-                               NET_SSID, *n->ssid ? n->ssid : "<hidden SSID>",
-                               NET_OBS, n->obs_count,
-                               NET_RANGE, range,
-                               NET_CHANNELS, *n->channels ? n->channels : "—",
-                               NET_TAGS, tags,
-                               NET_FIRST, n->first_seen_text && *n->first_seen_text ? n->first_seen_text : "—",
-                               NET_VENDOR, n->vendor,
-                               NET_FIRST_POS, fpos,
-                               NET_LAST_POS, lpos,
-                               NET_EXTRA, extra_one,
-                               NET_BW, bw && *bw ? bw : "—",
-                               NET_PHY, phy && *phy ? phy : "—",
-                               NET_COUNTRY, country && *country ? country : "—",
-                               NET_WPS, wps_text ? wps_text : "—",
-                               -1);
-            g_free(range); g_free(tags); g_free(fpos); g_free(lpos); g_free(extra_one);
-            g_free(bw); g_free(phy); g_free(country); g_free(wps); g_free(wpsm); g_free(wps_text);
+        WifiDbNetworkReader *reader = wifi_db_network_reader_open(app->db_path, &error);
+        if (!reader) {
+            set_status(app, "DB: %s", error ? error : "could not open database");
+            g_free(error);
+            return;
         }
-        g_ptr_array_unref(rows);
+        DbNetworkLoad *load = g_new0(DbNetworkLoad, 1);
+        load->app = app;
+        load->reader = reader;
+        GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(app->tree_network));
+        if (!gtk_tree_sortable_get_sort_column_id(GTK_TREE_SORTABLE(model),
+                                                  &app->network_sort_id,
+                                                  &app->network_sort_order)) {
+            app->network_sort_id = GTK_TREE_SORTABLE_UNSORTED_SORT_COLUMN_ID;
+            app->network_sort_order = GTK_SORT_ASCENDING;
+        }
+        app->network_sort_suspended = TRUE;
+        gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
+                                             GTK_TREE_SORTABLE_UNSORTED_SORT_COLUMN_ID,
+                                             GTK_SORT_ASCENDING);
+        g_object_set_data(G_OBJECT(app->window), "db-network-load", load);
+        app->network_load_source = g_idle_add(load_db_network_batch, load);
+        return;
     } else {
         guint count = 0;
         NetworkEntry **entries = dataset_networks_sorted(app->ds, &count);
@@ -3209,7 +3333,7 @@ static void build_ui(App *app) {
     gtk_window_set_title(GTK_WINDOW(app->window), APP_TITLE);
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1440, 860);
     gtk_window_set_position(GTK_WINDOW(app->window), GTK_WIN_POS_CENTER);
-    g_signal_connect(app->window, "destroy", G_CALLBACK(on_destroy), NULL);
+    g_signal_connect(app->window, "destroy", G_CALLBACK(on_destroy), app);
 
     GtkTargetEntry targets[] = { { (gchar *)"text/uri-list", 0, 0 } };
     gtk_drag_dest_set(app->window, GTK_DEST_DEFAULT_ALL, targets,

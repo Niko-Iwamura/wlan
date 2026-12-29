@@ -44,6 +44,16 @@ typedef struct {
 
 void db_network_free(gpointer p);
 
+typedef struct WifiDbNetworkReader WifiDbNetworkReader;
+
+/* Open a forward-only reader for the persistent network table. Each call to
+ * next returns one owned DbNetwork, NULL at EOF, or NULL with *error set. */
+WifiDbNetworkReader *wifi_db_network_reader_open(const gchar *path,
+                                                  gchar **error);
+DbNetwork *wifi_db_network_reader_next(WifiDbNetworkReader *reader,
+                                       gchar **error);
+void wifi_db_network_reader_close(WifiDbNetworkReader *reader);
+
 /* Merge every network of @ds into the database at @path (creates the file and
  * schema on first use). Merging is additive: obs counts add up, first/last
  * seen widen, channels/tags/sources union. Returns FALSE with *error set on

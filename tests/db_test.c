@@ -87,6 +87,18 @@ int main(int argc, char **argv) {
     gchar *error = NULL;
     check(wifi_db_upsert_dataset(db_path, ds, &error), "first upsert");
     if (error) { fprintf(stderr, "  err: %s\n", error); g_free(error); error = NULL; }
+    WifiDbNetworkReader *reader = wifi_db_network_reader_open(db_path, &error);
+    guint streamed_count = 0;
+    while (reader) {
+        DbNetwork *network = wifi_db_network_reader_next(reader, &error);
+        if (!network) break;
+        streamed_count++;
+        db_network_free(network);
+    }
+    check(reader != NULL && streamed_count == 8 && error == NULL,
+          "forward-only DB reader streams all 8 networks");
+    wifi_db_network_reader_close(reader);
+    g_clear_pointer(&error, g_free);
     guint64 ledger_count = 0;
     check(wifi_db_observation_count(db_path, &ledger_count, &error) && ledger_count == 8,
           "DB API reports exact first-import ledger count");
