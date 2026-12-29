@@ -9,7 +9,7 @@
 
 CC      ?= gcc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-deprecated-declarations
-PKGS     = gtk+-3.0 json-glib-1.0 libarchive sqlite3
+PKGS     = gtk+-3.0 json-glib-1.0 libarchive sqlite3 libcurl
 CFLAGS  += $(shell pkg-config --cflags $(PKGS))
 LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
 
@@ -17,11 +17,12 @@ BIN   = wifi-report-atlas
 TEST  = model_test
 DBTEST = db_test
 OUITEST = oui_test
-SRCS  = src/main.c src/model.c src/db.c
-HDRS  = src/model.h src/db.h src/oui_table.h
+MAPTEST = map_test
+SRCS  = src/main.c src/model.c src/db.c src/mapview.c
+HDRS  = src/model.h src/db.h src/oui_table.h src/mapview.h
 TEST_LOG_DIR ?= ../wlan/logs
 
-.PHONY: all test test-db test-oui update-oui clean
+.PHONY: all test test-db test-oui test-map update-oui clean
 
 all: $(BIN)
 
@@ -48,11 +49,19 @@ $(OUITEST): tests/oui_test.c src/model.c $(HDRS)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/oui_test.c src/model.c \
 	  $(shell pkg-config --libs json-glib-1.0 libarchive) -lm
 
+$(MAPTEST): tests/map_test.c src/mapview.c src/mapview.h
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/map_test.c src/mapview.c \
+	  $(shell pkg-config --libs $(PKGS)) -lm
+
+# Deterministic projection tests; no external capture logs required.
+test-map: $(MAPTEST)
+	./$(MAPTEST)
+
 test-oui: $(OUITEST)
 	./$(OUITEST)
 
 clean:
-	rm -f $(BIN) $(TEST) $(DBTEST) $(OUITEST)
+	rm -f $(BIN) $(TEST) $(DBTEST) $(OUITEST) $(MAPTEST)
 
 # Refresh the bundled IEEE MA-L / MA-M / MA-S / IAB registrant table.
 update-oui:

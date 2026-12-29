@@ -7,6 +7,7 @@
  */
 #include "model.h"
 #include "db.h"
+#include "mapview.h"
 
 #include <gdk/gdk.h>
 #include <gdk/gdkkeysyms.h>
@@ -24,6 +25,7 @@ enum {
     VIEW_COMPARE,
     VIEW_OVERVIEW,
     VIEW_DB_OVERVIEW,
+    VIEW_MAP,
     VIEW_COUNT
 };
 
@@ -137,6 +139,10 @@ typedef struct {
     WifiRecord *selected;
     Annotation *editing_annotation;
     Annotation *selected_note;
+
+    GtkWidget *map_area;
+    GtkWidget *map_status;
+    MapView *map;
 
     gchar *snapshot_path;
 } App;
@@ -943,6 +949,45 @@ static void on_export_db_clicked(GtkButton *button, gpointer data) {
 
 static void rebuild_db_overview(App *app);
 
+/* Map tab: collect the located observations + notes currently in scope.
+ * The map keeps copies, so this runs on every rebuild without touching
+ * record lifetimes; the first non-empty payload auto-fits the viewport. */
+static void rebuild_map(App *app) {
+    GPtrArray *pts = g_ptr_array_new_with_free_func(map_point_free);
+    for (guint i = 0; i < app->filtered->len; i++) {
+        WifiRecord *r = g_ptr_array_index(app->filtered, i);
+        if (!r->has_location) continue;
+        MapPoint *p = g_new0(MapPoint, 1);
+        p->latitude = r->latitude;
+        p->longitude = r->longitude;
+        p->has_level = r->has_level;
+        p->level = r->level;
+        p->timestamp_ms = r->timestamp_ms;
+        g_ptr_array_add(pts, p);
+    }
+    GPtrArray *notes = g_ptr_array_new_with_free_func(map_note_free);
+    guint located_notes = 0;
+    for (guint i = 0; i < app->ds->annotations->len; i++) {
+        Annotation *a = g_ptr_array_index(app->ds->annotations, i);
+        if (!a->has_location) continue;
+        MapNote *n = g_new0(MapNote, 1);
+        n->latitude = a->latitude;
+        n->longitude = a->longitude;
+        n->text = g_strdup(a->text ? a->text : "");
+        g_ptr_array_add(notes, n);
+        located_notes++;
+    }
+    guint located = pts->len;
+    map_view_set_points(app->map, pts, notes);   /* takes ownership */
+
+    gchar *msg = g_strdup_printf("%u located observation%s · %u note%s · %u of %u in scope",
+                                 located, located == 1 ? "" : "s",
+                                 located_notes, located_notes == 1 ? "" : "s",
+                                 app->filtered->len, app->ds->records->len);
+    gtk_label_set_text(GTK_LABEL(app->map_status), msg);
+    g_free(msg);
+}
+
 static void rebuild_view(App *app) {
     switch (app->view) {
     case VIEW_SSIDS:
@@ -958,6 +1003,9 @@ static void rebuild_view(App *app) {
         break;
     case VIEW_DB_OVERVIEW:
         rebuild_db_overview(app);
+        break;
+    case VIEW_MAP:
+        rebuild_map(app);
         break;
     case VIEW_OBSERVATIONS:
     default:
@@ -2953,6 +3001,60 @@ static GtkWidget *build_db_overview_page(App *app) {
     return box;
 }
 
+static void on_map_fit_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    map_view_fit(app->map);
+}
+
+static void on_map_zoom_in_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    map_view_zoom(app->map, 1);
+}
+
+static void on_map_zoom_out_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    App *app = data;
+    map_view_zoom(app->map, -1);
+}
+
+/* OpenStreetMap tab: toolbar + full-bleed tile canvas */
+static GtkWidget *build_map_page(App *app) {
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+
+    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(bar), 8);
+
+    GtkWidget *fit = gtk_button_new_with_label("Fit data");
+    gtk_widget_set_tooltip_text(fit,
+        "Zoom and centre the map onto every located observation and note in scope");
+    g_signal_connect(fit, "clicked", G_CALLBACK(on_map_fit_clicked), app);
+    gtk_box_pack_start(GTK_BOX(bar), fit, FALSE, FALSE, 0);
+
+    GtkWidget *zout = gtk_button_new_with_label("−");
+    gtk_widget_set_tooltip_text(zout, "Zoom out");
+    g_signal_connect(zout, "clicked", G_CALLBACK(on_map_zoom_out_clicked), app);
+    gtk_box_pack_start(GTK_BOX(bar), zout, FALSE, FALSE, 0);
+
+    GtkWidget *zin = gtk_button_new_with_label("+");
+    gtk_widget_set_tooltip_text(zin, "Zoom in");
+    g_signal_connect(zin, "clicked", G_CALLBACK(on_map_zoom_in_clicked), app);
+    gtk_box_pack_start(GTK_BOX(bar), zin, FALSE, FALSE, 0);
+
+    app->map_status = label_new("", "muted small", 1);
+    gtk_widget_set_hexpand(app->map_status, TRUE);
+    gtk_box_pack_end(GTK_BOX(bar), app->map_status, TRUE, TRUE, 0);
+
+    gtk_box_pack_start(GTK_BOX(box), bar, FALSE, FALSE, 0);
+
+    app->map_area = map_view_new(&app->map);
+    gtk_widget_set_hexpand(app->map_area, TRUE);
+    gtk_widget_set_vexpand(app->map_area, TRUE);
+    gtk_box_pack_start(GTK_BOX(box), app->map_area, TRUE, TRUE, 0);
+    return box;
+}
+
 static GtkWidget *build_observation_page(App *app) {
     GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
@@ -3498,6 +3600,8 @@ static void build_ui(App *app) {
                              gtk_label_new("Overview"));
     gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_db_overview_page(app),
                              gtk_label_new("DB Overview"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(app->notebook), build_map_page(app),
+                             gtk_label_new("Map"));
     g_signal_connect(app->notebook, "switch-page", G_CALLBACK(on_page_switch), app);
 
     GtkWidget *inspector = build_inspector(app);
@@ -3678,6 +3782,7 @@ int main(int argc, char **argv) {
 
     gtk_main();
 
+    map_view_free(app->map);
     g_ptr_array_free(app->filtered, TRUE);
     dataset_free(app->ds);
     g_free(app->query);

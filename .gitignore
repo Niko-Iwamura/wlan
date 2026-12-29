@@ -3,6 +3,8 @@ wifi-report-atlas*
 model_test
 db_test
 oui_test
+map_test
+build/
 *.o
 *.so
 *.exe

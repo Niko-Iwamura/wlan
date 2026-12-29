@@ -50,6 +50,12 @@ and it normalizes every scan into a workable evidence table.
 - **Device / route compare** — pick two imported captures and run the
   co-location check (BSSID Jaccard, strong-signal matches ≤ -65 dBm within
   90 s, rare APs, annotation timing). Verdict: strong / possible / weak / none.
+- **Map** — an OpenStreetMap tab (page 7): signal-coloured observation dots
+  with a time-ordered trail, amber note markers, wheel zoom anchored on the
+  pointer, drag to pan, *Fit data*, live scale bar and visible OSM
+  attribution (click the credit for the licence page). Tiles download
+  asynchronously, cache on disk for 30 days (revalidated with
+  `If-Modified-Since`) and the tile source is configurable — see Extras.
 
 ### Network database (SQLite stack)
 
@@ -92,10 +98,11 @@ and update time.
 
 ```sh
 sudo apt install gcc pkg-config libgtk-3-dev libjson-glib-dev \
-                 libarchive-dev libsqlite3-dev
+                 libarchive-dev libsqlite3-dev libcurl4-openssl-dev
 make
 ./wifi-report-atlas            # or: ./wifi-report-atlas capture1.json capture2.zip
 make test TEST_LOG_DIR=../wlan/logs     # model + db test suite (needs the real logs)
+make test-map                           # map projection tests (deterministic, offline)
 ```
 
 Runtime deps are the shared libraries above; `sqlite3` (any 3.x) is only needed
@@ -104,9 +111,16 @@ if you want to poke at exported databases from the shell.
 ## Extras
 
 - `--snapshot out.png` (or `$WIFI_ATLAS_SNAPSHOT`) renders the window for 1.8 s
-  and writes a PNG — used for the screenshots in `screenshots/`.
+  and writes a PNG — used for the screenshots in `screenshots/`. On a Wayland
+  session the grab reads the wrong display and produces a black frame: prefix
+  the run with `GDK_BACKEND=x11` (Xvfb/Xwayland) to get a real capture.
 - `$WIFI_ATLAS_START_PAGE` selects the initial tab (0 Observations, 1 SSID
-  groups, 2 BSSID, 3 Network DB, 4 Compare).
+  groups, 2 BSSID, 3 Network DB, 4 Compare, 5 Overview, 6 DB Overview, 7 Map).
+- `$WIFI_ATLAS_TILE_URL` overrides the map tile template (must contain
+  `{z}/{x}/{y}`) and `$WIFI_ATLAS_TILE_ATTRIBUTION` the corner credit. The
+  default source is OSM France; per the OSMF tile policy the URL is never
+  hard-coded — `tile.openstreetmap.org` blocks many networks (including some
+  residential egress IPs) and forbids offline/bulk prefetching.
 - A bundled sample dataset loads on first start so the UI is never empty.
 
 ## Fixes in this revision
@@ -128,9 +142,10 @@ if you want to poke at exported databases from the shell.
 
 ```
 src/model.c|h   data model: import, normalization, aggregation, comparison, export
-src/db.c|h      persistent SQLite network database
+db.c|h      persistent SQLite network database
+src/mapview.c|h OpenStreetMap tab: Web Mercator projection, tile cache, cairo renderer
 src/main.c      GTK3 UI
-tests/          model_test.c, db_test.c
-data/           sample.json used by the tests
+tests/          model_test.c, db_test.c, map_test.c
+data/           sample.json + map_sample.json (GPS walk fixture for the map tab)
 screenshots/    rendered by `--snapshot`
 ```
