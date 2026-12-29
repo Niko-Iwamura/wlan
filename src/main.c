@@ -786,12 +786,12 @@ static void rebuild_networks(App *app) {
         if (!gtk_tree_sortable_get_sort_column_id(GTK_TREE_SORTABLE(model),
                                                   &app->network_sort_id,
                                                   &app->network_sort_order)) {
-            app->network_sort_id = GTK_TREE_SORTABLE_UNSORTED_SORT_COLUMN_ID;
+            app->network_sort_id = GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID;
             app->network_sort_order = GTK_SORT_ASCENDING;
         }
         app->network_sort_suspended = TRUE;
         gtk_tree_sortable_set_sort_column_id(GTK_TREE_SORTABLE(model),
-                                             GTK_TREE_SORTABLE_UNSORTED_SORT_COLUMN_ID,
+                                             GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID,
                                              GTK_SORT_ASCENDING);
         g_object_set_data(G_OBJECT(app->window), "db-network-load", load);
         app->network_load_source = g_idle_add(load_db_network_batch, load);
