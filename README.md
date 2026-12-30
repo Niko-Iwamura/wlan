@@ -82,6 +82,51 @@ and update time.
   sorted unique sets, not append-only lists. Existing databases containing
   repeated list entries are normalized in place on first open; observation
   rows and network counts are preserved.
+- **Every GPS point a network was observed at** is kept in the `network_gps`
+  table — one row per BSSID/SSID/point, across all files and sessions:
+
+  ```
+  bssid, ssid, latitude, longitude          PRIMARY KEY (without rowid)
+  accuracy                                 metres, smallest seen there (NULL = unknown)
+  interpolated                             1 = estimated between two GPS fixes
+  observations                             located scans stamped at this exact point
+  first_seen, last_seen                    epoch ms of those scans
+  signal_min, signal_max, signal_avg       dBm over those scans
+  ```
+
+  Query it with the CLI (`make`'s tests do the same through the API):
+
+  ```sh
+  sqlite3 ~/.local/share/wifi-report-atlas/networks.db \
+    "select latitude, longitude, observations, signal_avg from network_gps \
+     where bssid = '44:df:65:dc:55:51' order by first_seen"   # where was this network seen
+  sqlite3 networks.db "select bssid, ssid, observations from network_gps \
+     where latitude between 55.04 and 55.05 and longitude between 82.93 and 82.94"  # what was seen here
+  ```
+
+  `observations` (the ledger) carries the same position per scan plus its
+  provenance: `accuracy`, `altitude`, `fix_time_ms` (the GPS fix used) and
+  `interpolated`. The Network DB tab shows the point count per network
+  (`GPS PTS`) and the DB Overview card the located share of the ledger.
+- **Positions of scans.** Sensor Logger interleaves `Location` rows with
+  `WiFi` rows, so every scan gets the position of the device at its own
+  time: the GPS fix taken at the scan, or the nearest fix within 5 s, as
+  is; otherwise a time-weighted point between the fixes just before and
+  just after the scan, when both lie within 30 s
+  (`$WIFI_ATLAS_GPS_WINDOW_MS`); otherwise nothing. Interpolated points are
+  flagged (`interpolated = 1`, `fix_time_ms` NULL) and keep the worse of the
+  two fixes' accuracies. On captures with a 20 s GPS interval this locates
+  88 % of scans where the nearest-fix-only rule located 58 %. Points are
+  rounded to 7 decimals (~1 cm) so every scan stamped from one fix shares
+  one point identity.
+- Re-importing a capture never moves a stored position, but a ledger row
+  that was stored *without* one (imports made before this release only
+  counted a fix within 5 s) gets the position found for it now, and the
+  corresponding `network_gps` row.
+- Schema v6 migrates v5 files in place: the ledger gains its four GPS
+  columns and `network_gps` is backfilled from the positions already in the
+  ledger, so nothing has to be imported again. (Older files are still kept
+  as `.v1.bak` and rebuilt as before.)
 - The **Network DB** tab has a *Show persistent DB* switch that loads the table
   straight from SQLite (everything ever imported, not just this session) and an
   info bar with the live row count.
@@ -125,6 +170,9 @@ if you want to poke at exported databases from the shell.
 
 ## Fixes in this revision
 
+- Scans that fell between two GPS fixes were dropped when neither was
+  within 5 s; they are now located by interpolation and recorded as GPS
+  points in `network_gps` (see *Network database*).
 - *All tags* was empty after import — the dropdown is now repopulated on every
   rebuild and preserves the active selection.
 - Background transparency — the toplevel window uses an opaque background;

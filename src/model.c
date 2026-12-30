@@ -315,7 +315,18 @@ void network_entry_free(gpointer p) {
     if (e->countries) g_ptr_array_free(e->countries, TRUE);
     if (e->wps_manus) g_ptr_array_free(e->wps_manus, TRUE);
     if (e->wps_models) g_ptr_array_free(e->wps_models, TRUE);
+    if (e->gps_points) g_hash_table_destroy(e->gps_points);
     g_free(e);
+}
+
+/* Every GPS point a network was observed at counts once, however many scans
+ * were taken there; the set mirrors the persistent network_gps table. The
+ * table owns @key whether or not the point was new (g_hash_table_add keeps
+ * the key it is given either way), so it is never freed here. */
+static void network_entry_add_location(NetworkEntry *e, WifiRecord *r) {
+    if (!e->gps_points) e->gps_points = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (g_hash_table_add(e->gps_points, g_strdup_printf("%.7f\x1f%.7f", r->latitude, r->longitude)))
+        e->gps_count++;
 }
 
 static void network_entry_add_source(NetworkEntry *e, const gchar *source) {
@@ -457,6 +468,7 @@ void dataset_clear(Dataset *ds) {
     g_clear_pointer(&ds->record_keys, g_hash_table_destroy);
     ds->duplicate_records = 0;
     ds->manual_annotation_counter = 0;
+    ds->location_pass_fixes = ds->location_pass_records = ds->location_pass_notes = G_MAXUINT;
 }
 
 void dataset_free(Dataset *ds) {
@@ -607,6 +619,7 @@ static void dataset_stage_location(Dataset *ds, LocationFix *f) {
     if (!ds->locations)
         ds->locations = g_ptr_array_new_with_free_func(location_fix_free);
     g_ptr_array_add(ds->locations, f);
+    ds->location_staged++;
 }
 
 static gchar *annotation_text_of(JsonObject *o) {
@@ -939,55 +952,128 @@ static gint location_fix_cmp(gconstpointer a, gconstpointer b) {
     return 0;
 }
 
-static LocationFix *nearest_location(Dataset *ds, gint64 t, gint64 window_ms) {
-    if (!ds->locations || !ds->locations->len || !t) return NULL;
+/* Index of the first fix with timestamp >= t (ds->locations sorted by time). */
+static guint location_lower_bound(Dataset *ds, gint64 t) {
     guint lo = 0, hi = ds->locations->len;
     while (lo < hi) {
         guint mid = (lo + hi) / 2;
         LocationFix *f = g_ptr_array_index(ds->locations, mid);
         if (f->timestamp_ms < t) lo = mid + 1; else hi = mid;
     }
-    LocationFix *best = NULL;
-    gint64 best_d = G_MAXINT64;
-    guint start = lo ? lo - 1 : 0;
-    for (guint k = start; k < ds->locations->len && k <= lo; k++) {
-        LocationFix *f = g_ptr_array_index(ds->locations, k);
-        gint64 d = llabs(f->timestamp_ms - t);
-        if (d < best_d) { best_d = d; best = f; }
-    }
-    return (best && best_d <= window_ms) ? best : NULL;
+    return lo;
 }
 
-/* GPS fixes are kept only where they matter: nearest fix within 5 s is
- * stamped onto each WiFi scan and each annotation; unused fixes are pruned
- * once the import completes. */
+/* Positions are kept with 7 decimals (~1 cm): far below any GPS accuracy, and
+ * it gives every scan stamped from one fix the same point identity. */
+static gdouble round_coord(gdouble v) {
+    return round(v * 1e7) / 1e7;
+}
+
+/* A lone fix counts as the scan position only this close to the scan (the
+ * rule the first GPS support shipped with). */
+#define GPS_NEAREST_MS 5000
+/* Default of $WIFI_ATLAS_GPS_WINDOW_MS: how far from a scan the fixes before
+ * and after it may lie for the scan position to be interpolated between them. */
+#define GPS_DEFAULT_WINDOW_MS 30000
+
+static guint gps_window_ms(void) {
+    const gchar *env = g_getenv("WIFI_ATLAS_GPS_WINDOW_MS");
+    guint64 v = env ? g_ascii_strtoull(env, NULL, 10) : 0;
+    return (v > 0 && v <= 600000) ? (guint)v : GPS_DEFAULT_WINDOW_MS;
+}
+
+typedef struct {
+    gdouble latitude, longitude;
+    gdouble accuracy;        /* metres, 0 = unknown */
+    gboolean interpolated;   /* estimated between two fixes rather than taken from one */
+    gint64 fix_ms;           /* epoch ms of the fix used; 0 when interpolated */
+    gboolean has_altitude;
+    gdouble altitude;
+} ScanPosition;
+
+/* Where the device was when the scan at @t ran:
+ *  - the fix taken at @t or the nearest fix within GPS_NEAREST_MS, as is;
+ *  - otherwise a time-weighted point between the fixes just before and just
+ *    after @t, when both lie within @window_ms (interpolated = TRUE);
+ *  - otherwise no position (FALSE). Fixes that contribute are marked used so
+ *    the trail keeps them. */
+static gboolean locate_scan(Dataset *ds, gint64 t, guint window_ms, ScanPosition *pos) {
+    if (!ds->locations || !ds->locations->len || !t) return FALSE;
+    guint lo = location_lower_bound(ds, t);
+    LocationFix *prev = lo ? g_ptr_array_index(ds->locations, lo - 1) : NULL;
+    LocationFix *next = lo < ds->locations->len ? g_ptr_array_index(ds->locations, lo) : NULL;
+    gint64 d_prev = prev ? t - prev->timestamp_ms : G_MAXINT64;
+    gint64 d_next = next ? next->timestamp_ms - t : G_MAXINT64;
+
+    LocationFix *one = NULL;
+    if (d_next == 0) one = next;
+    else if (d_prev <= GPS_NEAREST_MS || d_next <= GPS_NEAREST_MS) one = d_prev <= d_next ? prev : next;
+    if (one) {
+        pos->latitude = round_coord(one->latitude);
+        pos->longitude = round_coord(one->longitude);
+        pos->accuracy = one->h_accuracy;
+        pos->interpolated = FALSE;
+        pos->fix_ms = one->timestamp_ms;
+        pos->has_altitude = one->has_altitude;
+        pos->altitude = one->altitude;
+        one->used = TRUE;
+        return TRUE;
+    }
+    if (d_prev <= (gint64)window_ms && d_next <= (gint64)window_ms) {
+        gdouble w = (gdouble)d_prev / (gdouble)(d_prev + d_next);
+        pos->latitude = round_coord(prev->latitude + w * (next->latitude - prev->latitude));
+        pos->longitude = round_coord(prev->longitude + w * (next->longitude - prev->longitude));
+        pos->accuracy = MAX(prev->h_accuracy, next->h_accuracy);
+        pos->interpolated = TRUE;
+        pos->fix_ms = 0;
+        pos->has_altitude = prev->has_altitude && next->has_altitude;
+        pos->altitude = pos->has_altitude ? prev->altitude + w * (next->altitude - prev->altitude) : 0.0;
+        prev->used = next->used = TRUE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Every scan and note gets the position of the device at its own time (see
+ * locate_scan); the fixes that contributed are kept, unused ones are pruned
+ * once the import completes. The pass re-estimates every record because
+ * fixes may have been staged after an earlier pass; it is skipped entirely
+ * when neither records nor fixes changed since the previous one. */
 static void attach_range_locations(Dataset *ds) {
     if (!ds->locations || !ds->locations->len) return;
+    if (ds->location_pass_fixes == ds->location_staged &&
+        ds->location_pass_records == ds->records->len &&
+        ds->location_pass_notes == ds->annotations->len) return;
     g_ptr_array_sort(ds->locations, location_fix_cmp);
+    guint window = gps_window_ms();
+    ScanPosition pos;
     for (guint i = 0; i < ds->records->len; i++) {
         WifiRecord *r = g_ptr_array_index(ds->records, i);
-        if (r->has_location || !r->timestamp_ms) continue;
-        LocationFix *f = nearest_location(ds, r->timestamp_ms, 5000);
-        if (f) {
+        if (!r->timestamp_ms) continue;
+        if (locate_scan(ds, r->timestamp_ms, window, &pos)) {
             r->has_location = TRUE;
-            r->latitude = f->latitude;
-            r->longitude = f->longitude;
-            r->loc_accuracy = f->h_accuracy;
-            f->used = TRUE;
+            r->latitude = pos.latitude;
+            r->longitude = pos.longitude;
+            r->loc_accuracy = pos.accuracy;
+            r->loc_interpolated = pos.interpolated;
+            r->loc_fix_ms = pos.fix_ms;
+            r->has_altitude = pos.has_altitude;
+            r->altitude = pos.altitude;
         }
     }
     for (guint i = 0; i < ds->annotations->len; i++) {
         Annotation *a = g_ptr_array_index(ds->annotations, i);
-        if (a->has_location || !a->timestamp_ms) continue;
-        LocationFix *f = nearest_location(ds, a->timestamp_ms, 5000);
-        if (f) {
+        if (!a->timestamp_ms) continue;
+        if (locate_scan(ds, a->timestamp_ms, window, &pos)) {
             a->has_location = TRUE;
-            a->latitude = f->latitude;
-            a->longitude = f->longitude;
-            a->loc_accuracy = f->h_accuracy;
-            f->used = TRUE;
+            a->latitude = pos.latitude;
+            a->longitude = pos.longitude;
+            a->loc_accuracy = pos.accuracy;
         }
     }
+    ds->location_pass_fixes = ds->location_staged;
+    ds->location_pass_records = ds->records->len;
+    ds->location_pass_notes = ds->annotations->len;
 }
 
 static void dataset_prune_locations(Dataset *ds) {
@@ -1437,6 +1523,7 @@ static void network_upsert_record(Dataset *ds, WifiRecord *r) {
     if (!r->bssid || !*r->bssid) return;
     NetworkEntry *e = network_get_or_create(ds, r);
     e->obs_count++;
+    if (r->has_location) network_entry_add_location(e, r);
     if (r->ssid && g_strcmp0(r->ssid, "<hidden SSID>") != 0) {
         g_free(e->ssid);
         e->ssid = g_strdup(r->ssid);
@@ -1444,6 +1531,14 @@ static void network_upsert_record(Dataset *ds, WifiRecord *r) {
     if (r->timestamp_ms) {
         if (!e->first_seen || r->timestamp_ms < e->first_seen) e->first_seen = r->timestamp_ms;
         if (!e->last_seen || r->timestamp_ms > e->last_seen) e->last_seen = r->timestamp_ms;
+        /* first/last position: that of the earliest/latest observation, when it has one
+         * (the same rule the persistent database applies) */
+        if (r->timestamp_ms == e->first_seen) {
+            e->has_first_loc = r->has_location; e->first_lat = r->latitude; e->first_lon = r->longitude;
+        }
+        if (r->timestamp_ms == e->last_seen) {
+            e->has_last_loc = r->has_location; e->last_lat = r->latitude; e->last_lon = r->longitude;
+        }
     }
     if (r->has_level) {
         if (!e->has_level) {

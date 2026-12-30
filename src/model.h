@@ -45,6 +45,10 @@ typedef struct {
     gboolean has_location;
     gdouble latitude, longitude;
     gdouble loc_accuracy;     /* metres, 0 = unknown */
+    gboolean loc_interpolated; /* position interpolated between the two bracketing GPS fixes */
+    gint64 loc_fix_ms;        /* epoch ms of the GPS fix used; 0 when interpolated or unknown */
+    gboolean has_altitude;
+    gdouble altitude;         /* metres */
     gchar *extra;             /* other columns: "key: value" lines + set flags */
     /* rich-capture columns, parsed into real fields ("has" = column present) */
     gboolean has_bw_mhz; gdouble bw_mhz;
@@ -105,6 +109,8 @@ typedef struct {
     gdouble first_lat, first_lon;
     gboolean has_last_loc;
     gdouble last_lat, last_lon;
+    GHashTable *gps_points;   /* set of "lat,lon" keys of located observations */
+    guint gps_count;          /* distinct GPS points this network was observed at */
 } NetworkEntry;
 
 typedef struct {
@@ -119,6 +125,10 @@ typedef struct {
     GHashTable *record_keys;   /* import-time dedupe set: time|bssid|freq|level|ssid */
     guint duplicate_records;   /* identical observations skipped (e.g. JSON + ZIP of one session) */
     GPtrArray *locations;     /* LocationFix* — staged at import, pruned to used fixes */
+    guint location_staged;     /* fixes ever staged (monotonic) */
+    guint location_pass_fixes;  /* snapshot of location_staged at the last attach pass */
+    guint location_pass_records;/* ds->records->len at the last attach pass */
+    guint location_pass_notes;  /* ds->annotations->len at the last attach pass */
 } Dataset;
 
 typedef struct {

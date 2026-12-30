@@ -5,8 +5,9 @@
  * ~/.local/share/wifi-report-atlas/networks.db), one row per BSSID/SSID pair.
  * Observation identities are kept in a ledger so re-importing the same scan
  * does not increment counts. Tags, channels, frequencies and sources are sets.
- * The file can be exported anywhere and inspected
- * with the sqlite3 CLI.
+ * Every GPS point a network was observed at is kept in network_gps (one row
+ * per BSSID/SSID/point, see wifi_db_load_network_gps). The file can be
+ * exported anywhere and inspected with the sqlite3 CLI.
  */
 #ifndef WIFI_ATLAS_DB_H
 #define WIFI_ATLAS_DB_H
@@ -40,9 +41,24 @@ typedef struct {
     gdouble first_lat, first_lon;
     gboolean has_last_loc;
     gdouble last_lat, last_lon;
+    guint gps_count;         /* distinct GPS points in network_gps */
 } DbNetwork;
 
 void db_network_free(gpointer p);
+
+/* One GPS point a network was observed at (network_gps row). */
+typedef struct {
+    gdouble latitude, longitude;
+    gdouble accuracy;        /* metres, 0 = unknown */
+    gboolean interpolated;   /* estimated between two fixes, not a fix itself */
+    guint observations;      /* located observations stamped at this exact point */
+    gboolean has_seen;
+    gint64 first_seen, last_seen; /* epoch ms */
+    gboolean has_signal;
+    gdouble signal_min, signal_max, signal_avg;
+} DbGpsPoint;
+
+void db_gps_point_free(gpointer p);
 
 typedef struct WifiDbNetworkReader WifiDbNetworkReader;
 
@@ -70,6 +86,15 @@ gboolean wifi_db_stats(const gchar *path, guint *networks, gchar **updated_at,
 /* Exact number of deduplicated rows in the persistent observation ledger. */
 gboolean wifi_db_observation_count(const gchar *path, guint64 *observations,
                                    gchar **error);
+/* GPS coverage of the database: distinct (network, point) rows in network_gps
+ * and ledger rows that carry a position. Any argument may be NULL. */
+gboolean wifi_db_gps_stats(const gchar *path, guint64 *points,
+                           guint64 *located_observations, gchar **error);
+/* Every GPS point @bssid (any SSID when @ssid is NULL, one SSID otherwise)
+ * was observed at, ordered by first_seen. Caller unrefs the array (elements
+ * via db_gps_point_free). Returns an empty array when there are none. */
+GPtrArray *wifi_db_load_network_gps(const gchar *path, const gchar *bssid,
+                                   const gchar *ssid, gchar **error);
 
 /* Consistent copy of the live database (sqlite3 backup API). */
 gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error);

@@ -42,7 +42,7 @@ enum {
 enum {
     NET_BSSID, NET_SSID, NET_OBS, NET_RANGE, NET_CHANNELS, NET_TAGS,
     NET_FIRST, NET_VENDOR, NET_FIRST_POS, NET_LAST_POS, NET_EXTRA,
-    NET_BW, NET_PHY, NET_COUNTRY, NET_WPS, NET_N
+    NET_BW, NET_PHY, NET_COUNTRY, NET_WPS, NET_GPS, NET_N
 };
 
 typedef struct {
@@ -499,7 +499,7 @@ static void rebuild_networks(App *app);
 
 static gboolean db_row_matches(App *app, const gchar *ssid, const gchar *bssid,
                                const gchar *vendor, const gchar *tags,
-                               guint obs, gboolean has_loc);
+                               guint obs, gboolean has_gps);
 
 static void restore_network_sort(App *app) {
     if (!app->network_sort_suspended || !app->tree_network) return;
@@ -556,6 +556,7 @@ static void append_db_network_row(App *app, DbNetwork *n) {
                        NET_PHY, phy && *phy ? phy : "—",
                        NET_COUNTRY, country && *country ? country : "—",
                        NET_WPS, wps_text ? wps_text : "—",
+                       NET_GPS, n->gps_count,
                        -1);
     g_free(range); g_free(tags); g_free(fpos); g_free(lpos); g_free(extra_one);
     g_free(bw); g_free(phy); g_free(country); g_free(wps); g_free(wpsm); g_free(wps_text);
@@ -578,9 +579,9 @@ static gboolean load_db_network_batch(gpointer data) {
         load->observations += n->obs_count;
         if (n->vendor && *n->vendor && g_strcmp0(n->vendor, "Unknown OUI") != 0 &&
             !g_str_has_prefix(n->vendor, "Randomized")) load->vendors++;
-        if (n->has_first_loc) load->gps++;
+        if (n->gps_count) load->gps++;
         if (db_row_matches(app, n->ssid, n->bssid, n->vendor, n->security_tags,
-                           n->obs_count, n->has_first_loc)) {
+                           n->obs_count, n->gps_count > 0)) {
             append_db_network_row(app, n);
         }
         db_network_free(n);
@@ -626,10 +627,10 @@ static void on_db_filter_changed(GtkWidget *w, gpointer data) {
 
 static gboolean db_row_matches(App *app, const gchar *ssid, const gchar *bssid,
                                const gchar *vendor, const gchar *tags,
-                               guint obs, gboolean has_loc) {
+                               guint obs, gboolean has_gps) {
     if (app->db_min_obs &&
         obs < (guint)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(app->db_min_obs))) return FALSE;
-    if (app->db_gps && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->db_gps)) && !has_loc) return FALSE;
+    if (app->db_gps && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->db_gps)) && !has_gps) return FALSE;
     if (app->db_tag) {
         gchar *t = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(app->db_tag));
         gboolean ok = !t || !*t || g_strcmp0(t, "All tags") == 0 || (tags && strstr(tags, t));
@@ -810,10 +811,10 @@ static void rebuild_networks(App *app) {
             n_net++; n_obs += e->obs_count;
             if (e->vendor && *e->vendor && g_strcmp0(e->vendor, "Unknown OUI") != 0 &&
                 !g_str_has_prefix(e->vendor, "Randomized")) n_vend++;
-            if (e->has_first_loc) n_gps++;
+            if (e->gps_count) n_gps++;
             gchar *tagstr = tags_join(e->tags, 0, FALSE);
             if (!db_row_matches(app, e->ssid, e->bssid, e->vendor, tagstr,
-                                e->obs_count, e->has_first_loc)) { g_free(tagstr); continue; }
+                                e->obs_count, e->gps_count > 0)) { g_free(tagstr); continue; }
             gchar *range = e->has_level
                 ? g_strdup_printf("%g … %g (avg %.1f)", e->min_level, e->max_level,
                                   e->level_samples ? e->sum_level / (gdouble)e->level_samples : 0.0)
@@ -852,6 +853,7 @@ static void rebuild_networks(App *app) {
                                NET_PHY, phy ? phy : "—",
                                NET_COUNTRY, country ? country : "—",
                                NET_WPS, wps_text ? wps_text : "—",
+                               NET_GPS, e->gps_count,
                                -1);
             g_free(range); g_free(channels); g_free(first); g_free(tagstr); g_free(fpos); g_free(lpos); g_free(extra_one);
             g_free(bw); g_free(phy); g_free(country); g_free(wps_text);
@@ -1576,6 +1578,9 @@ static void rebuild_db_overview(App *app) {
         g_free(ledger_error);
     }
 
+    guint64 gps_points = 0, located_rows = 0;
+    wifi_db_gps_stats(app->db_path, &gps_points, &located_rows, NULL);
+
     const guint ssid_count = g_hash_table_size(ssids);
     const guint channel_count = g_hash_table_size(channel_stats);
     const guint registrant_count = g_hash_table_size(registrants);
@@ -1590,13 +1595,16 @@ static void rebuild_db_overview(App *app) {
     gchar *hidden_text = g_strdup_printf("%u hidden network entries", hidden_networks);
     gchar *oui_sub = g_strdup_printf("%u registrants · %u network entries resolved",
                                       registrant_count, resolved_networks);
+    gchar *obs_sub = g_strdup_printf("deduplicated ledger rows · %" G_GUINT64_FORMAT " with a GPS position · %"
+                                     G_GUINT64_FORMAT " GPS points", located_rows, gps_points);
     set_db_overview_stat(app, 0, networks_text, "persistent BSSID / SSID records");
-    set_db_overview_stat(app, 1, observations_text, "deduplicated rows in the observation ledger");
+    set_db_overview_stat(app, 1, observations_text, obs_sub);
     set_db_overview_stat(app, 2, ssid_text, hidden_text);
     set_db_overview_stat(app, 3, channels_text, "distinct band / channel pairs");
     set_db_overview_stat(app, 4, oui_text, oui_sub);
     g_free(networks_text); g_free(observations_text); g_free(ssid_text);
     g_free(channels_text); g_free(oui_text); g_free(hidden_text); g_free(oui_sub);
+    g_free(obs_sub);
 
     if (network_count) {
         GHashTableIter tag_iter;
@@ -3211,7 +3219,8 @@ static GtkWidget *build_network_page(App *app) {
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_UINT, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+        G_TYPE_UINT);
     GtkTreeModel *net_sort = gtk_tree_model_sort_new_with_model(GTK_TREE_MODEL(app->store_network));
     app->tree_network = gtk_tree_view_new_with_model(net_sort);
     gtk_tree_view_set_rules_hint(GTK_TREE_VIEW(app->tree_network), TRUE);
@@ -3220,6 +3229,7 @@ static GtkWidget *build_network_page(App *app) {
     {
         const struct { const gchar *title; gint col; gint width; } ncols[] = {
             { "BSSID", NET_BSSID, 145 }, { "SSID", NET_SSID, 160 }, { "OBS", NET_OBS, 60 },
+            { "GPS PTS", NET_GPS, 70 },
             { "SIGNAL RANGE", NET_RANGE, 190 }, { "CHANNELS", NET_CHANNELS, 150 },
             { "SECURITY TAGS", NET_TAGS, 220 }, { "FIRST SEEN", NET_FIRST, 150 },
             { "OUI REGISTRANT", NET_VENDOR, 170 }, { "FIRST POS", NET_FIRST_POS, 150 },

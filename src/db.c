@@ -10,7 +10,11 @@
 #include <string.h>
 #include <stdio.h>
 
-#define DB_SCHEMA_VERSION "5"
+#define DB_SCHEMA_VERSION "6"
+/* schema_version of the last release whose files are migrated in place (v5 ->
+ * v6 adds the GPS columns and network_gps; older files were rebuilt from
+ * scratch, see db_open). */
+#define DB_SCHEMA_MIGRATE_FROM "5"
 
 static const char *SCHEMA_SQL =
     "CREATE TABLE IF NOT EXISTS meta (\n"
@@ -45,12 +49,32 @@ static const char *SCHEMA_SQL =
     "  tags TEXT NOT NULL DEFAULT '',\n"
     "  latitude REAL, longitude REAL,\n"
     "  source TEXT NOT NULL DEFAULT '',\n"
+    "  accuracy REAL,\n"
+    "  altitude REAL,\n"
+    "  fix_time_ms INTEGER,\n"
+    "  interpolated INTEGER NOT NULL DEFAULT 0,\n"
     "  PRIMARY KEY (bssid, ssid, time_ms, frequency, level)\n"
     ");\n"
+    "/* every GPS point a network was observed at: one row per BSSID/SSID/point */\n"
+    "CREATE TABLE IF NOT EXISTS network_gps (\n"
+    "  bssid TEXT NOT NULL,\n"
+    "  ssid TEXT NOT NULL DEFAULT '',\n"
+    "  latitude REAL NOT NULL,\n"
+    "  longitude REAL NOT NULL,\n"
+    "  accuracy REAL,\n"
+    "  interpolated INTEGER NOT NULL DEFAULT 0,\n"
+    "  observations INTEGER NOT NULL DEFAULT 0,\n"
+    "  first_seen INTEGER, last_seen INTEGER,\n"
+    "  signal_min REAL, signal_max REAL, signal_sum REAL NOT NULL DEFAULT 0,\n"
+    "  signal_samples INTEGER NOT NULL DEFAULT 0, signal_avg REAL,\n"
+    "  PRIMARY KEY (bssid, ssid, latitude, longitude)\n"
+    ") WITHOUT ROWID;\n"
     "CREATE INDEX IF NOT EXISTS idx_networks_first_seen ON networks(first_seen);\n"
     "CREATE INDEX IF NOT EXISTS idx_networks_obs_count ON networks(obs_count DESC);\n"
     "CREATE INDEX IF NOT EXISTS idx_networks_obs_count_ssid ON networks(obs_count DESC, ssid);\n"
-    "CREATE INDEX IF NOT EXISTS idx_obs_net ON observations(bssid, ssid);\n";
+    "CREATE INDEX IF NOT EXISTS idx_obs_net ON observations(bssid, ssid);\n"
+    "CREATE INDEX IF NOT EXISTS idx_obs_loc ON observations(latitude, longitude);\n"
+    "CREATE INDEX IF NOT EXISTS idx_network_gps_point ON network_gps(latitude, longitude);\n";
 
 
 static void db_set_error(gchar **error, const gchar *fmt, ...) {
@@ -232,6 +256,7 @@ static gchar *db_union_numeric(const gchar *stored, GArray *extra) {
 /* ------------------------------------------------------------------ */
 
 static gboolean db_normalize_network_lists(sqlite3 *db, gchar **error);
+static gboolean db_migrate_gps(sqlite3 *db, gchar **error);
 
 static sqlite3 *db_open(const gchar *path, gchar **error) {
     sqlite3 *db = NULL;
@@ -256,7 +281,11 @@ static sqlite3 *db_open(const gchar *path, gchar **error) {
             ver = g_strdup((const gchar *)sqlite3_column_text(st, 0));
     }
     sqlite3_finalize(st);
-    gboolean stale = ver && g_strcmp0(ver, DB_SCHEMA_VERSION) != 0;
+    /* Files older than DB_SCHEMA_MIGRATE_FROM have a single-column key and
+     * polluted additive counts: keep them as a backup and start clean. Files
+     * of that release are migrated in place below. */
+    gboolean stale = ver && g_strcmp0(ver, DB_SCHEMA_VERSION) != 0 &&
+                     g_strcmp0(ver, DB_SCHEMA_MIGRATE_FROM) != 0;
     g_free(ver);
     if (stale) {
         sqlite3_close(db);
@@ -280,7 +309,7 @@ static sqlite3 *db_open(const gchar *path, gchar **error) {
         sqlite3_close(db);
         return NULL;
     }
-    /* v4 -> v5: add network_extra without rebuilding (existing rows survive) */
+    /* column additions that keep existing rows (network_extra since v5) */
     {
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('networks') WHERE name='network_extra'",
@@ -290,9 +319,113 @@ static sqlite3 *db_open(const gchar *path, gchar **error) {
             if (st) sqlite3_finalize(st);
             sqlite3_exec(db, "ALTER TABLE networks ADD COLUMN network_extra TEXT NOT NULL DEFAULT ''", NULL, NULL, NULL);
         }
-        db_put_meta(db, "schema_version", DB_SCHEMA_VERSION);
     }
+    /* v5 -> v6: GPS columns on the ledger and network_gps backfilled from it */
+    if (!db_migrate_gps(db, error)) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    db_put_meta(db, "schema_version", DB_SCHEMA_VERSION);
     return db;
+}
+
+/* Column exists? (pragma_table_info, so it works on any SQLite 3.x) */
+static gboolean db_has_column(sqlite3 *db, const gchar *table, const gchar *column) {
+    sqlite3_stmt *st = NULL;
+    gchar *sql = g_strdup_printf("SELECT 1 FROM pragma_table_info('%s') WHERE name='%s'", table, column);
+    gboolean present = sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW;
+    if (st) sqlite3_finalize(st);
+    g_free(sql);
+    return present;
+}
+
+static gboolean db_add_column(sqlite3 *db, const gchar *table, const gchar *column,
+                              const gchar *type, gchar **error) {
+    gchar *sql = g_strdup_printf("ALTER TABLE %s ADD COLUMN %s %s", table, column, type);
+    gchar *errmsg = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK)
+        db_set_error(error, "migrate %s.%s: %s", table, column, errmsg ? errmsg : sqlite3_errmsg(db));
+    sqlite3_free(errmsg);
+    g_free(sql);
+    return rc == SQLITE_OK;
+}
+
+/* v5 -> v6, in place. The ledger gains accuracy / altitude / fix_time_ms /
+ * interpolated, and every located ledger row is folded into network_gps once.
+ * The ledger already holds the position of each observation, so nothing has
+ * to be imported again; rows written before this release were stamped with
+ * the nearest-fix rule only (interpolated = 0, fix_time_ms unknown). */
+static gboolean db_migrate_gps(sqlite3 *db, gchar **error) {
+    if (!db_has_column(db, "observations", "accuracy") &&
+        !db_add_column(db, "observations", "accuracy", "REAL", error)) return FALSE;
+    if (!db_has_column(db, "observations", "altitude") &&
+        !db_add_column(db, "observations", "altitude", "REAL", error)) return FALSE;
+    if (!db_has_column(db, "observations", "fix_time_ms") &&
+        !db_add_column(db, "observations", "fix_time_ms", "INTEGER", error)) return FALSE;
+    if (!db_has_column(db, "observations", "interpolated") &&
+        !db_add_column(db, "observations", "interpolated", "INTEGER NOT NULL DEFAULT 0", error)) return FALSE;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='gps_backfill_version'",
+                           -1, &st, NULL) != SQLITE_OK) {
+        db_set_error(error, "backfill marker: %s", sqlite3_errmsg(db));
+        return FALSE;
+    }
+    gboolean done = FALSE;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        done = g_strcmp0((const gchar *)sqlite3_column_text(st, 0), "1") == 0;
+    sqlite3_finalize(st);
+    if (done) return TRUE;
+
+    gchar *errmsg = NULL;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &errmsg) != SQLITE_OK) {
+        db_set_error(error, "begin backfill: %s", errmsg ? errmsg : sqlite3_errmsg(db));
+        sqlite3_free(errmsg);
+        return FALSE;
+    }
+    /* another process may have backfilled while this connection waited */
+    st = NULL;
+    done = FALSE;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='gps_backfill_version'",
+                           -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+        done = g_strcmp0((const gchar *)sqlite3_column_text(st, 0), "1") == 0;
+    sqlite3_finalize(st);
+    if (done) {
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        return TRUE;
+    }
+    /* level < -900 is the ledger's "no signal" sentinel: never part of the stats */
+    static const char *BACKFILL_SQL =
+        "INSERT OR IGNORE INTO network_gps (bssid, ssid, latitude, longitude, accuracy, interpolated,"
+        " observations, first_seen, last_seen, signal_min, signal_max, signal_sum, signal_samples, signal_avg) "
+        "SELECT bssid, ssid, latitude, longitude, NULL, 0, COUNT(*), MIN(time_ms), MAX(time_ms),"
+        " MIN(CASE WHEN level > -900 THEN level END), MAX(CASE WHEN level > -900 THEN level END),"
+        " COALESCE(SUM(CASE WHEN level > -900 THEN level ELSE 0 END), 0),"
+        " SUM(CASE WHEN level > -900 THEN 1 ELSE 0 END),"
+        " AVG(CASE WHEN level > -900 THEN level END)"
+        " FROM observations WHERE latitude IS NOT NULL"
+        " GROUP BY bssid, ssid, latitude, longitude";
+    if (sqlite3_exec(db, BACKFILL_SQL, NULL, NULL, &errmsg) != SQLITE_OK) {
+        db_set_error(error, "backfill network_gps: %s", errmsg ? errmsg : sqlite3_errmsg(db));
+        sqlite3_free(errmsg);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    if (sqlite3_exec(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('gps_backfill_version', '1')",
+                     NULL, NULL, &errmsg) != SQLITE_OK) {
+        db_set_error(error, "stamp backfill: %s", errmsg ? errmsg : sqlite3_errmsg(db));
+        sqlite3_free(errmsg);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, &errmsg) != SQLITE_OK) {
+        db_set_error(error, "commit backfill: %s", errmsg ? errmsg : sqlite3_errmsg(db));
+        sqlite3_free(errmsg);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static void db_put_meta(sqlite3 *db, const gchar *key, const gchar *value) {
@@ -742,6 +875,49 @@ static NetworkEntry *temp_net_entry(TempNet *t) {
     return e;
 }
 
+/* One row per BSSID/SSID/point; counts add up, ranges widen, the smallest
+ * accuracy wins. Prepared once per upsert. */
+static const char *DB_GPS_UPSERT_SQL =
+    "INSERT INTO network_gps (bssid, ssid, latitude, longitude, accuracy, interpolated,"
+    " observations, first_seen, last_seen, signal_min, signal_max, signal_sum, signal_samples, signal_avg)"
+    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    " ON CONFLICT(bssid, ssid, latitude, longitude) DO UPDATE SET"
+    "  observations = observations + 1,"
+    "  accuracy = MIN(COALESCE(accuracy, excluded.accuracy), COALESCE(excluded.accuracy, accuracy)),"
+    "  interpolated = MAX(interpolated, excluded.interpolated),"
+    "  first_seen = MIN(COALESCE(first_seen, excluded.first_seen), COALESCE(excluded.first_seen, first_seen)),"
+    "  last_seen = MAX(COALESCE(last_seen, excluded.last_seen), COALESCE(excluded.last_seen, last_seen)),"
+    "  signal_min = MIN(COALESCE(signal_min, excluded.signal_min), COALESCE(excluded.signal_min, signal_min)),"
+    "  signal_max = MAX(COALESCE(signal_max, excluded.signal_max), COALESCE(excluded.signal_max, signal_max)),"
+    "  signal_sum = signal_sum + COALESCE(excluded.signal_sum, 0),"
+    "  signal_samples = signal_samples + COALESCE(excluded.signal_samples, 0),"
+    "  signal_avg = (signal_sum + COALESCE(excluded.signal_sum, 0)) / NULLIF(signal_samples + COALESCE(excluded.signal_samples, 0), 0)";
+
+/* Fold one located observation into network_gps (@ssid = canonical SSID). */
+static void db_gps_step(sqlite3_stmt *gps, WifiRecord *r, const gchar *ssid) {
+    sqlite3_reset(gps);
+    sqlite3_clear_bindings(gps);
+    sqlite3_bind_text(gps, 1, r->bssid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(gps, 2, ssid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(gps, 3, r->latitude);
+    sqlite3_bind_double(gps, 4, r->longitude);
+    if (r->loc_accuracy > 0) sqlite3_bind_double(gps, 5, r->loc_accuracy);
+    else sqlite3_bind_null(gps, 5);
+    sqlite3_bind_int(gps, 6, r->loc_interpolated ? 1 : 0);
+    sqlite3_bind_int(gps, 7, 1);
+    if (r->timestamp_ms) { sqlite3_bind_int64(gps, 8, r->timestamp_ms); sqlite3_bind_int64(gps, 9, r->timestamp_ms); }
+    else { sqlite3_bind_null(gps, 8); sqlite3_bind_null(gps, 9); }
+    if (r->has_level) {
+        sqlite3_bind_double(gps, 10, r->level); sqlite3_bind_double(gps, 11, r->level);
+        sqlite3_bind_double(gps, 12, r->level); sqlite3_bind_int(gps, 13, 1);
+        sqlite3_bind_double(gps, 14, r->level);
+    } else {
+        sqlite3_bind_null(gps, 10); sqlite3_bind_null(gps, 11);
+        sqlite3_bind_null(gps, 12); sqlite3_bind_null(gps, 13); sqlite3_bind_null(gps, 14);
+    }
+    sqlite3_step(gps);
+}
+
 gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
     gchar *err = NULL;
     sqlite3 *db = db_open(path, &err);
@@ -750,17 +926,30 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
     sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
     sqlite3_stmt *led = NULL;
     if (sqlite3_prepare_v2(db,
-            "INSERT OR IGNORE INTO observations (bssid, ssid, time_ms, frequency, level, channel, tags, latitude, longitude, source)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)", -1, &led, NULL) != SQLITE_OK) {
+            "INSERT OR IGNORE INTO observations (bssid, ssid, time_ms, frequency, level, channel, tags, latitude, longitude, source,"
+            " accuracy, altitude, fix_time_ms, interpolated)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", -1, &led, NULL) != SQLITE_OK) {
         db_set_error(error, "ledger: %s", sqlite3_errmsg(db));
         sqlite3_finalize(led);
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(db);
         return FALSE;
     }
+    sqlite3_stmt *gps = NULL, *relocate = NULL;
+    if (sqlite3_prepare_v2(db, DB_GPS_UPSERT_SQL, -1, &gps, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+            "UPDATE observations SET latitude=?, longitude=?, accuracy=?, altitude=?, fix_time_ms=?, interpolated=?"
+            " WHERE bssid=? AND ssid=? AND time_ms=? AND frequency=? AND level=? AND latitude IS NULL",
+            -1, &relocate, NULL) != SQLITE_OK) {
+        db_set_error(error, "prepare network_gps: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(led); sqlite3_finalize(gps); sqlite3_finalize(relocate);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        return FALSE;
+    }
     DbUpsertStmts stmts;
     if (!db_upsert_stmts_init(db, &stmts, error)) {
-        sqlite3_finalize(led);
+        sqlite3_finalize(led); sqlite3_finalize(gps); sqlite3_finalize(relocate);
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(db);
         return FALSE;
@@ -772,9 +961,10 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
         WifiRecord *r = g_ptr_array_index(ds->records, i);
         if (!*r->bssid) continue;
         gchar *combo = security_combo_text(r->tags);
+        gchar *cs = db_canon(r->ssid);
         sqlite3_reset(led);
         sqlite3_bind_text(led, 1, r->bssid, -1, SQLITE_TRANSIENT);
-        { gchar *cs = db_canon(r->ssid); sqlite3_bind_text(led, 2, cs, -1, SQLITE_TRANSIENT); g_free(cs); }
+        sqlite3_bind_text(led, 2, cs, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(led, 3, r->timestamp_ms);
         sqlite3_bind_int(led, 4, r->has_frequency ? (int)r->frequency : 0);
         sqlite3_bind_double(led, 5, r->has_level ? r->level : -999.0);
@@ -783,14 +973,47 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
         if (r->has_location) { sqlite3_bind_double(led, 8, r->latitude); sqlite3_bind_double(led, 9, r->longitude); }
         else { sqlite3_bind_null(led, 8); sqlite3_bind_null(led, 9); }
         sqlite3_bind_text(led, 10, r->source_file ? r->source_file : "", -1, SQLITE_TRANSIENT);
+        if (r->has_location && r->loc_accuracy > 0) sqlite3_bind_double(led, 11, r->loc_accuracy);
+        else sqlite3_bind_null(led, 11);
+        if (r->has_location && r->has_altitude) sqlite3_bind_double(led, 12, r->altitude);
+        else sqlite3_bind_null(led, 12);
+        if (r->has_location && r->loc_fix_ms) sqlite3_bind_int64(led, 13, r->loc_fix_ms);
+        else sqlite3_bind_null(led, 13);
+        sqlite3_bind_int(led, 14, r->has_location && r->loc_interpolated ? 1 : 0);
         gboolean is_new = sqlite3_step(led) == SQLITE_DONE && sqlite3_changes(db) == 1;
         g_free(combo);
-        if (is_new) temp_net_add(temp_net_get(fresh, r), r);
+        if (is_new) {
+            temp_net_add(temp_net_get(fresh, r), r);
+            if (r->has_location) db_gps_step(gps, r, cs);
+        } else if (r->has_location) {
+            /* A row the ledger already holds without a position (it was imported
+             * when only a fix within 5 s counted) gets the position we can find
+             * for it now. A position already stored is never moved. */
+            sqlite3_reset(relocate);
+            sqlite3_clear_bindings(relocate);
+            sqlite3_bind_double(relocate, 1, r->latitude);
+            sqlite3_bind_double(relocate, 2, r->longitude);
+            if (r->loc_accuracy > 0) sqlite3_bind_double(relocate, 3, r->loc_accuracy);
+            else sqlite3_bind_null(relocate, 3);
+            if (r->has_altitude) sqlite3_bind_double(relocate, 4, r->altitude);
+            else sqlite3_bind_null(relocate, 4);
+            if (r->loc_fix_ms) sqlite3_bind_int64(relocate, 5, r->loc_fix_ms);
+            else sqlite3_bind_null(relocate, 5);
+            sqlite3_bind_int(relocate, 6, r->loc_interpolated ? 1 : 0);
+            sqlite3_bind_text(relocate, 7, r->bssid, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(relocate, 8, cs, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(relocate, 9, r->timestamp_ms);
+            sqlite3_bind_int(relocate, 10, r->has_frequency ? (int)r->frequency : 0);
+            sqlite3_bind_double(relocate, 11, r->has_level ? r->level : -999.0);
+            if (sqlite3_step(relocate) == SQLITE_DONE && sqlite3_changes(db) == 1)
+                db_gps_step(gps, r, cs);
+        }
+        g_free(cs);
         /* merge extra lines for this network key */
         if (r->extra && *r->extra) {
-            gchar *cs = db_canon(r->ssid);
-            gchar *key = g_strdup_printf("%s\x1f%s", r->bssid, cs);
-            g_free(cs);
+            gchar *xcs = db_canon(r->ssid);
+            gchar *key = g_strdup_printf("%s\x1f%s", r->bssid, xcs);
+            g_free(xcs);
             gchar *cur = g_hash_table_lookup(extras, key);
             GString *acc = g_string_new(cur ? cur : "");
             gchar **lines = g_strsplit(r->extra, "\n", -1);
@@ -809,6 +1032,8 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
         }
     }
     sqlite3_finalize(led);
+    sqlite3_finalize(gps);
+    sqlite3_finalize(relocate);
 
     GHashTableIter it; gpointer v;
     g_hash_table_iter_init(&it, fresh);
@@ -859,43 +1084,18 @@ struct WifiDbNetworkReader {
     sqlite3_stmt *stmt;
 };
 
-WifiDbNetworkReader *wifi_db_network_reader_open(const gchar *path,
-                                                  gchar **error) {
-    gchar *err = NULL;
-    sqlite3 *db = db_open(path, &err);
-    if (!db) {
-        if (error) *error = err; else g_free(err);
-        return NULL;
-    }
-    sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db,
-            "SELECT bssid, ssid, oui, vendor, security_tags, channels, frequencies,"
-            " sources, extra, network_extra, obs_count, signal_min, signal_max, signal_avg, first_seen, last_seen,"
-            " first_lat, first_lon, last_lat, last_lon FROM networks ORDER BY obs_count DESC, ssid",
-            -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        db_set_error(error, "prepare network reader: %s", sqlite3_errmsg(db));
-        sqlite3_close(db);
-        return NULL;
-    }
+/* Columns of the network SELECTs (networks table aliased as "networks"):
+ * 0..19 are the stored aggregates, 20 = gps_count (distinct points in
+ * network_gps, a primary-key range count per row). */
+#define DB_NETWORK_COLUMNS_SQL \
+    "networks.bssid, networks.ssid, networks.oui, networks.vendor, networks.security_tags," \
+    " networks.channels, networks.frequencies, networks.sources, networks.extra, networks.network_extra," \
+    " networks.obs_count, networks.signal_min, networks.signal_max, networks.signal_avg," \
+    " networks.first_seen, networks.last_seen," \
+    " networks.first_lat, networks.first_lon, networks.last_lat, networks.last_lon," \
+    " (SELECT COUNT(*) FROM network_gps g WHERE g.bssid = networks.bssid AND g.ssid = networks.ssid)"
 
-    WifiDbNetworkReader *reader = g_new0(WifiDbNetworkReader, 1);
-    reader->db = db;
-    reader->stmt = stmt;
-    return reader;
-}
-
-DbNetwork *wifi_db_network_reader_next(WifiDbNetworkReader *reader,
-                                       gchar **error) {
-    if (!reader || !reader->stmt) return NULL;
-    int rc = sqlite3_step(reader->stmt);
-    if (rc == SQLITE_DONE) return NULL;
-    if (rc != SQLITE_ROW) {
-        db_set_error(error, "read network row: %s", sqlite3_errmsg(reader->db));
-        return NULL;
-    }
-
-    sqlite3_stmt *stmt = reader->stmt;
+static DbNetwork *db_network_read(sqlite3_stmt *stmt) {
     DbNetwork *n = g_new0(DbNetwork, 1);
     n->bssid = g_strdup((const gchar *)sqlite3_column_text(stmt, 0) ?: "");
     n->ssid = g_strdup((const gchar *)sqlite3_column_text(stmt, 1) ?: "");
@@ -936,7 +1136,44 @@ DbNetwork *wifi_db_network_reader_next(WifiDbNetworkReader *reader,
         n->last_lat = sqlite3_column_double(stmt, 18);
         n->last_lon = sqlite3_column_double(stmt, 19);
     }
+    n->gps_count = (guint)sqlite3_column_int64(stmt, 20);
     return n;
+}
+
+WifiDbNetworkReader *wifi_db_network_reader_open(const gchar *path,
+                                                  gchar **error) {
+    gchar *err = NULL;
+    sqlite3 *db = db_open(path, &err);
+    if (!db) {
+        if (error) *error = err; else g_free(err);
+        return NULL;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+            "SELECT " DB_NETWORK_COLUMNS_SQL " FROM networks ORDER BY obs_count DESC, ssid",
+            -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        db_set_error(error, "prepare network reader: %s", sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return NULL;
+    }
+
+    WifiDbNetworkReader *reader = g_new0(WifiDbNetworkReader, 1);
+    reader->db = db;
+    reader->stmt = stmt;
+    return reader;
+}
+
+DbNetwork *wifi_db_network_reader_next(WifiDbNetworkReader *reader,
+                                       gchar **error) {
+    if (!reader || !reader->stmt) return NULL;
+    int rc = sqlite3_step(reader->stmt);
+    if (rc == SQLITE_DONE) return NULL;
+    if (rc != SQLITE_ROW) {
+        db_set_error(error, "read network row: %s", sqlite3_errmsg(reader->db));
+        return NULL;
+    }
+    return db_network_read(reader->stmt);
 }
 
 void wifi_db_network_reader_close(WifiDbNetworkReader *reader) {
@@ -1020,6 +1257,90 @@ gboolean wifi_db_observation_count(const gchar *path, guint64 *observations,
     if (stmt) sqlite3_finalize(stmt);
     sqlite3_close(db);
     return ok;
+}
+
+void db_gps_point_free(gpointer p) {
+    g_free(p);
+}
+
+gboolean wifi_db_gps_stats(const gchar *path, guint64 *points,
+                           guint64 *located_observations, gchar **error) {
+    gchar *err = NULL;
+    sqlite3 *db = db_open(path, &err);
+    if (!db) {
+        if (error) *error = err; else g_free(err);
+        return FALSE;
+    }
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok = FALSE;
+    if (sqlite3_prepare_v2(db,
+            "SELECT (SELECT COUNT(*) FROM network_gps),"
+            " (SELECT COUNT(*) FROM observations WHERE latitude IS NOT NULL)",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (points) *points = (guint64)sqlite3_column_int64(stmt, 0);
+            if (located_observations) *located_observations = (guint64)sqlite3_column_int64(stmt, 1);
+            ok = TRUE;
+        }
+    }
+    if (!ok)
+        db_set_error(error, "GPS stats: %s", sqlite3_errmsg(db));
+    if (stmt) sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return ok;
+}
+
+GPtrArray *wifi_db_load_network_gps(const gchar *path, const gchar *bssid,
+                                   const gchar *ssid, gchar **error) {
+    GPtrArray *out = g_ptr_array_new_with_free_func(db_gps_point_free);
+    if (!bssid || !*bssid) {
+        db_set_error(error, "GPS points: no BSSID given");
+        return out;
+    }
+    gchar *err = NULL;
+    sqlite3 *db = db_open(path, &err);
+    if (!db) {
+        if (error) *error = err; else g_free(err);
+        return out;
+    }
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok = sqlite3_prepare_v2(db,
+        "SELECT latitude, longitude, accuracy, interpolated, observations, first_seen, last_seen,"
+        " signal_min, signal_max, signal_avg FROM network_gps"
+        " WHERE bssid = ?1 AND (?2 IS NULL OR ssid = ?2)"
+        " ORDER BY first_seen, latitude, longitude", -1, &stmt, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(stmt, 1, bssid, -1, SQLITE_TRANSIENT);
+        if (ssid) sqlite3_bind_text(stmt, 2, ssid, -1, SQLITE_TRANSIENT);
+        else sqlite3_bind_null(stmt, 2);
+        for (;;) {
+            int rc = sqlite3_step(stmt);
+            if (rc == SQLITE_DONE) break;
+            if (rc != SQLITE_ROW) { ok = FALSE; break; }
+            DbGpsPoint *p = g_new0(DbGpsPoint, 1);
+            p->latitude = sqlite3_column_double(stmt, 0);
+            p->longitude = sqlite3_column_double(stmt, 1);
+            p->accuracy = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? 0.0 : sqlite3_column_double(stmt, 2);
+            p->interpolated = sqlite3_column_int(stmt, 3) != 0;
+            p->observations = (guint)sqlite3_column_int64(stmt, 4);
+            if (sqlite3_column_type(stmt, 5) != SQLITE_NULL) {
+                p->has_seen = TRUE;
+                p->first_seen = sqlite3_column_int64(stmt, 5);
+                p->last_seen = sqlite3_column_int64(stmt, 6);
+            }
+            if (sqlite3_column_type(stmt, 7) != SQLITE_NULL) {
+                p->has_signal = TRUE;
+                p->signal_min = sqlite3_column_double(stmt, 7);
+                p->signal_max = sqlite3_column_double(stmt, 8);
+                p->signal_avg = sqlite3_column_double(stmt, 9);
+            }
+            g_ptr_array_add(out, p);
+        }
+    }
+    if (!ok) db_set_error(error, "GPS points: %s", sqlite3_errmsg(db));
+    if (stmt) sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return out;
 }
 
 gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error) {
