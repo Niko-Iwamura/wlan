@@ -142,6 +142,7 @@ typedef struct {
 
     GtkWidget *map_area;
     GtkWidget *map_status;
+    GtkWidget *map_db;          /* toggle: draw the persistent DB */
     MapView *map;
 
     gchar *snapshot_path;
@@ -588,6 +589,14 @@ static gboolean load_db_network_batch(gpointer data) {
     }
 
     gboolean done = error != NULL || load->eof;
+    /* count up while loading ("…" = not final), never leave the session totals */
+    const guint totals[4] = { load->loaded, load->observations, load->vendors, load->gps };
+    for (guint i = 0; i < 4; i++) {
+        if (!app->db_stat[i]) continue;
+        gchar *val = g_strdup_printf(done ? "%u" : "%u…", totals[i]);
+        gtk_label_set_text(GTK_LABEL(app->db_stat[i]), val);
+        g_free(val);
+    }
     if (error) {
         set_status(app, "DB: %s", error);
         g_free(error);
@@ -596,14 +605,6 @@ static gboolean load_db_network_batch(gpointer data) {
         app->network_load_source = 0;
         g_object_set_data(G_OBJECT(app->window), "db-network-load", NULL);
         wifi_db_network_reader_close(load->reader);
-        gchar *vals[4] = { g_strdup_printf("%u", load->loaded),
-                           g_strdup_printf("%u", load->observations),
-                           g_strdup_printf("%u", load->vendors),
-                           g_strdup_printf("%u", load->gps) };
-        for (guint i = 0; i < 4; i++) {
-            if (app->db_stat[i]) gtk_label_set_text(GTK_LABEL(app->db_stat[i]), vals[i]);
-            g_free(vals[i]);
-        }
         restore_network_sort(app);
         g_free(load);
         return G_SOURCE_REMOVE;
@@ -801,6 +802,8 @@ static void rebuild_networks(App *app) {
                                              GTK_TREE_SORTABLE_DEFAULT_SORT_COLUMN_ID,
                                              GTK_SORT_ASCENDING);
         g_object_set_data(G_OBJECT(app->window), "db-network-load", load);
+        for (guint i = 0; i < 4; i++)
+            if (app->db_stat[i]) gtk_label_set_text(GTK_LABEL(app->db_stat[i]), "0…");
         app->network_load_source = g_idle_add(load_db_network_batch, load);
         return;
     } else {
@@ -954,9 +957,29 @@ static void rebuild_db_overview(App *app);
 /* Map tab: collect the located observations + notes currently in scope.
  * The map keeps copies, so this runs on every rebuild without touching
  * record lifetimes; the first non-empty payload auto-fits the viewport. */
+static void add_db_map_point(const gchar *bssid, const gchar *ssid, gdouble lat, gdouble lon,
+                             gboolean has_level, gdouble level, gpointer data) {
+    MapPoint *p = g_new0(MapPoint, 1); /* timestamp 0: no walking trail */
+    p->latitude = lat;
+    p->longitude = lon;
+    p->has_level = has_level;
+    p->level = level;
+    p->bssid = g_strdup(bssid);
+    p->ssid = g_strdup(ssid);
+    g_ptr_array_add(data, p);
+}
+
 static void rebuild_map(App *app) {
     GPtrArray *pts = g_ptr_array_new_with_free_func(map_point_free);
-    for (guint i = 0; i < app->filtered->len; i++) {
+    gboolean from_db = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->map_db));
+    if (from_db) {
+        gchar *error = NULL;
+        if (!wifi_db_each_gps_point(app->db_path, add_db_map_point, pts, &error)) {
+            set_status(app, "DB: %s", error ? error : "could not read database");
+            g_free(error);
+        }
+    }
+    for (guint i = 0; !from_db && i < app->filtered->len; i++) {
         WifiRecord *r = g_ptr_array_index(app->filtered, i);
         if (!r->has_location) continue;
         MapPoint *p = g_new0(MapPoint, 1);
@@ -965,6 +988,8 @@ static void rebuild_map(App *app) {
         p->has_level = r->has_level;
         p->level = r->level;
         p->timestamp_ms = r->timestamp_ms;
+        p->bssid = g_strdup(r->bssid);
+        p->ssid = g_strdup(r->ssid);
         g_ptr_array_add(pts, p);
     }
     GPtrArray *notes = g_ptr_array_new_with_free_func(map_note_free);
@@ -986,6 +1011,11 @@ static void rebuild_map(App *app) {
                                  located, located == 1 ? "" : "s",
                                  located_notes, located_notes == 1 ? "" : "s",
                                  app->filtered->len, app->ds->records->len);
+    if (from_db) {
+        g_free(msg);
+        msg = g_strdup_printf("%u DB points (all imports, filters not applied) · %u session note%s",
+                              located, located_notes, located_notes == 1 ? "" : "s");
+    }
     gtk_label_set_text(GTK_LABEL(app->map_status), msg);
     g_free(msg);
 }
@@ -1937,12 +1967,16 @@ static void drop_sample_if_only(App *app, const gchar *path) {
     if (app->ds->sources->len != 1) return;
     if (g_strcmp0(g_ptr_array_index(app->ds->sources, 0), "Sensor Logger sample.json") != 0) return;
     if (g_strcmp0(path, "Sensor Logger sample.json") == 0) return;
+    g_ptr_array_set_size(app->filtered, 0);
+    gtk_list_store_clear(app->store_obs);
+    /* reset after the clear: removing rows can select another one */
     app->selected = NULL;
     app->editing_annotation = NULL;
     app->selected_note = NULL;
-    g_ptr_array_set_size(app->filtered, 0);
-    gtk_list_store_clear(app->store_obs);
     dataset_clear(app->ds);
+    /* nothing may keep showing freed sample data while imports are running */
+    rebuild_all(app);
+    update_inspector(app);
 }
 
 /* Parses one file and merges only the rows it added into the persistent DB.
@@ -2208,16 +2242,31 @@ static void bulk_toggled(GtkCellRendererToggle *cell, gchar *row, gpointer data)
     (void)cell;
     GtkTreeIter it;
     gboolean on;
+    if (g_object_get_data(G_OBJECT(data), "busy")) return;
     if (!gtk_tree_model_get_iter_from_string(data, &it, row)) return;
     gtk_tree_model_get(data, &it, BULK_ON, &on, -1);
     gtk_list_store_set(data, &it, BULK_ON, !on, -1);
+}
+
+/* while importing: the table scrolls, but the dialog cannot be changed or closed */
+static void bulk_set_busy(GtkWidget *dialog, GtkListStore *store, gboolean busy) {
+    const gint responses[] = { 1, 2, GTK_RESPONSE_APPLY, GTK_RESPONSE_CLOSE };
+    for (guint i = 0; i < G_N_ELEMENTS(responses); i++)
+        gtk_dialog_set_response_sensitive(GTK_DIALOG(dialog), responses[i], !busy);
+    g_object_set_data(G_OBJECT(store), "busy", GINT_TO_POINTER(busy));
+}
+
+static gboolean bulk_delete_event(GtkWidget *dialog, GdkEvent *event, gpointer store) {
+    (void)dialog;
+    (void)event;
+    return g_object_get_data(G_OBJECT(store), "busy") != NULL;
 }
 
 static void bulk_run(App *app, GtkWidget *dialog, GtkListStore *store) {
     GtkTreeModel *m = GTK_TREE_MODEL(store);
     GtkTreeIter it;
     guint done = 0, failed = 0;
-    gtk_widget_set_sensitive(dialog, FALSE);
+    bulk_set_busy(dialog, store, TRUE);
     for (gboolean ok = gtk_tree_model_get_iter_first(m, &it); ok; ok = gtk_tree_model_iter_next(m, &it)) {
         gboolean on;
         gchar *path = NULL;
@@ -2258,7 +2307,7 @@ static void bulk_run(App *app, GtkWidget *dialog, GtkListStore *store) {
     rebuild_all(app);
     update_inspector(app);
     set_status(app, "Bulk import: %u files imported, %u failed", done, failed);
-    gtk_widget_set_sensitive(dialog, TRUE);
+    bulk_set_busy(dialog, store, FALSE);
 }
 
 static void on_bulk_clicked(GtkButton *button, gpointer data) {
@@ -2287,6 +2336,7 @@ static void on_bulk_clicked(GtkButton *button, gpointer data) {
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_container_add(GTK_CONTAINER(scroll), view);
     gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), scroll, TRUE, TRUE, 0);
+    g_signal_connect(dialog, "delete-event", G_CALLBACK(bulk_delete_event), store);
     gtk_widget_show_all(dialog);
     for (gint r; (r = gtk_dialog_run(GTK_DIALOG(dialog))) > 0 || r == GTK_RESPONSE_APPLY;) {
         if (r == GTK_RESPONSE_APPLY) bulk_run(app, dialog, store);
@@ -3028,6 +3078,13 @@ static void on_map_zoom_out_clicked(GtkButton *btn, gpointer data) {
 }
 
 /* OpenStreetMap tab: toolbar + full-bleed tile canvas */
+static void on_map_db_toggled(GtkToggleButton *button, gpointer data) {
+    (void)button;
+    App *app = data;
+    rebuild_map(app);
+    map_view_fit(app->map);
+}
+
 static GtkWidget *build_map_page(App *app) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
@@ -3049,6 +3106,10 @@ static GtkWidget *build_map_page(App *app) {
     gtk_widget_set_tooltip_text(zin, "Zoom in");
     g_signal_connect(zin, "clicked", G_CALLBACK(on_map_zoom_in_clicked), app);
     gtk_box_pack_start(GTK_BOX(bar), zin, FALSE, FALSE, 0);
+
+    app->map_db = gtk_check_button_new_with_label("All imports (DB)");
+    g_signal_connect(app->map_db, "toggled", G_CALLBACK(on_map_db_toggled), app);
+    gtk_box_pack_start(GTK_BOX(bar), app->map_db, FALSE, FALSE, 0);
 
     app->map_status = label_new("", "muted small", 1);
     gtk_widget_set_hexpand(app->map_status, TRUE);
@@ -3238,8 +3299,11 @@ static GtkWidget *build_network_page(App *app) {
             { "COUNTRY", NET_COUNTRY, 90 }, { "WPS", NET_WPS, 170 },
         };
         for (guint i = 0; i < G_N_ELEMENTS(ncols); i++) {
+            /* one line per row: EXTRA holds multi-line text */
+            GtkCellRenderer *cell = gtk_cell_renderer_text_new();
+            g_object_set(cell, "single-paragraph-mode", TRUE, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
             GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
-                ncols[i].title, gtk_cell_renderer_text_new(), "text", ncols[i].col, NULL);
+                ncols[i].title, cell, "text", ncols[i].col, NULL);
             g_object_set_data(G_OBJECT(col), "copy-model-column",
                               GINT_TO_POINTER(ncols[i].col + 1));
             gtk_tree_view_column_set_resizable(col, TRUE);

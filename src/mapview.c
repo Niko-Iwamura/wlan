@@ -86,6 +86,11 @@ struct MapView {
     gchar *source_label;       /* "host/segment", shown in the corner chip */
     gchar *cache_dir;          /* ~/.cache/wifi-report-atlas/tiles/<slug> */
 
+    /* click selection */
+    gchar *selected;           /* BSSID whose area is shown, or NULL */
+    GtkWidget *popover;
+    gdouble press_x, press_y;
+
     /* attribution hit box (widget coords), refreshed on every draw */
     gdouble attr_x0, attr_y0, attr_x1, attr_y1;
 };
@@ -94,7 +99,13 @@ struct MapView {
 /* small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-void map_point_free(gpointer p) { g_free(p); }
+void map_point_free(gpointer p) {
+    MapPoint *m = p;
+    if (!m) return;
+    g_free(m->bssid);
+    g_free(m->ssid);
+    g_free(m);
+}
 
 void map_note_free(gpointer p) {
     MapNote *n = p;
@@ -409,13 +420,19 @@ static void draw_trail_and_dots(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy
         }
     }
 
-    /* observation dots, coloured by signal strength */
+    /* observation dots, coloured by signal strength; one per 4 px cell, so a
+     * whole database stays quick to pan */
+    GHashTable *cells = g_hash_table_new(g_direct_hash, g_direct_equal);
+    gint vw = gtk_widget_get_allocated_width(mv->widget);
+    gint vh = gtk_widget_get_allocated_height(mv->widget);
     for (guint i = 0; i < mv->points->len; i++) {
         MapPoint *p = g_ptr_array_index(mv->points, i);
         gdouble px, py;
         mv_ll2px(p->latitude, p->longitude, mv->zoom, &px, &py);
         gdouble sx = px - ox, sy = py - oy;
-        if (sx < -12 || sy < -12) continue;
+        if (sx < -12 || sy < -12 || sx > vw + 12 || sy > vh + 12) continue;
+        guint cell = (guint)((sx + 12) / 4) << 16 | (guint)((sy + 12) / 4);
+        if (!g_hash_table_add(cells, GUINT_TO_POINTER(cell + 1))) continue;
         gdouble r, g, b;
         signal_color(p->level, p->has_level, &r, &g, &b);
         cairo_arc(cr, sx, sy, 4.6, 0, 2.0 * M_PI);
@@ -425,6 +442,8 @@ static void draw_trail_and_dots(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy
         cairo_set_line_width(cr, 1.2);
         cairo_stroke(cr);
     }
+
+    g_hash_table_destroy(cells);
 
     /* notes: amber diamonds */
     for (guint i = 0; i < mv->notes->len; i++) {
@@ -542,6 +561,9 @@ static void draw_hud(MapView *mv, cairo_t *cr, gint w, gint h) {
     }
 }
 
+static void draw_selection(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy);
+static void draw_router(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy);
+
 static gboolean on_map_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     MapView *mv = data;
     gint W = gtk_widget_get_allocated_width(w);
@@ -602,9 +624,273 @@ static gboolean on_map_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         }
     }
 
+    draw_selection(mv, cr, ox, oy);
     draw_trail_and_dots(mv, cr, ox, oy);
+    draw_router(mv, cr, ox, oy);
     draw_hud(mv, cr, W, H);
     return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* selection: coverage area + router estimate                          */
+/* ------------------------------------------------------------------ */
+
+/* corrections: one group per BSSID with the true position (lat, lon) and the
+ * error of the raw estimate at that time (dlat, dlon) */
+static gchar *routers_path(void) {
+    return g_build_filename(g_get_user_data_dir(), "wifi-report-atlas", "routers.ini", NULL);
+}
+
+static GKeyFile *routers_load(void) {
+    GKeyFile *k = g_key_file_new();
+    gchar *path = routers_path();
+    g_key_file_load_from_file(k, path, G_KEY_FILE_NONE, NULL);
+    g_free(path);
+    return k;
+}
+
+static void routers_save(GKeyFile *k) {
+    gchar *path = routers_path(), *dir = g_path_get_dirname(path);
+    GError *error = NULL;
+    g_mkdir_with_parents(dir, 0700);
+    if (!g_key_file_save_to_file(k, path, &error)) {
+        g_warning("cannot save %s: %s", path, error->message);
+        g_clear_error(&error);
+    }
+    g_free(dir);
+    g_free(path);
+}
+
+/* signal-weighted centroid of the places where the selected network was heard */
+static gboolean raw_estimate(MapView *mv, gdouble *lat, gdouble *lon) {
+    gdouble sum = 0, slat = 0, slon = 0;
+    for (guint i = 0; i < mv->points->len; i++) {
+        MapPoint *p = g_ptr_array_index(mv->points, i);
+        if (g_strcmp0(p->bssid, mv->selected) != 0) continue;
+        gdouble w = pow(10.0, (p->has_level ? p->level : -90.0) / 20.0);
+        sum += w;
+        slat += w * p->latitude;
+        slon += w * p->longitude;
+    }
+    if (sum <= 0) return FALSE;
+    *lat = slat / sum;
+    *lon = slon / sum;
+    return TRUE;
+}
+
+/* a corrected network uses its true position; others get the raw estimate
+ * shifted by the mean error of all corrections */
+static gboolean router_position(MapView *mv, gdouble *lat, gdouble *lon, gboolean *corrected) {
+    GKeyFile *k = routers_load();
+    *corrected = g_key_file_has_group(k, mv->selected);
+    gboolean ok = TRUE;
+    if (*corrected) {
+        *lat = g_key_file_get_double(k, mv->selected, "lat", NULL);
+        *lon = g_key_file_get_double(k, mv->selected, "lon", NULL);
+    } else if ((ok = raw_estimate(mv, lat, lon))) {
+        gchar **groups = g_key_file_get_groups(k, NULL);
+        gdouble dlat = 0, dlon = 0;
+        guint n = 0;
+        for (; groups[n]; n++) {
+            dlat += g_key_file_get_double(k, groups[n], "dlat", NULL);
+            dlon += g_key_file_get_double(k, groups[n], "dlon", NULL);
+        }
+        if (n) { *lat += dlat / n; *lon += dlon / n; }
+        g_strfreev(groups);
+    }
+    g_key_file_free(k);
+    return ok;
+}
+
+static void set_correction(MapView *mv, gdouble lat, gdouble lon) {
+    gdouble rlat, rlon;
+    if (!raw_estimate(mv, &rlat, &rlon)) return;
+    GKeyFile *k = routers_load();
+    g_key_file_set_double(k, mv->selected, "lat", lat);
+    g_key_file_set_double(k, mv->selected, "lon", lon);
+    g_key_file_set_double(k, mv->selected, "dlat", lat - rlat);
+    g_key_file_set_double(k, mv->selected, "dlon", lon - rlon);
+    routers_save(k);
+    g_key_file_free(k);
+    gtk_widget_queue_draw(mv->widget);
+}
+
+typedef struct { gdouble x, y; } Pt;
+
+static gint cmp_pt(const void *a, const void *b, gpointer data) {
+    (void)data;
+    const Pt *p = a, *q = b;
+    if (p->x != q->x) return p->x < q->x ? -1 : 1;
+    return p->y < q->y ? -1 : p->y > q->y;
+}
+
+static gdouble cross(Pt o, Pt a, Pt b) {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+/* convex hull (monotone chain) of the selected network's observations */
+static void draw_selection(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
+    if (!mv->selected) return;
+    GArray *a = g_array_new(FALSE, FALSE, sizeof(Pt));
+    for (guint i = 0; i < mv->points->len; i++) {
+        MapPoint *p = g_ptr_array_index(mv->points, i);
+        if (g_strcmp0(p->bssid, mv->selected) != 0) continue;
+        Pt q;
+        mv_ll2px(p->latitude, p->longitude, mv->zoom, &q.x, &q.y);
+        q.x -= ox; q.y -= oy;
+        g_array_append_val(a, q);
+    }
+    guint n = a->len;
+    if (n) {
+        g_array_sort_with_data(a, cmp_pt, NULL);
+        Pt *p = (Pt *)a->data, *h = g_new(Pt, 2 * n + 1);
+        guint k = 0;
+        for (guint i = 0; i < n; i++) {
+            while (k >= 2 && cross(h[k - 2], h[k - 1], p[i]) <= 0) k--;
+            h[k++] = p[i];
+        }
+        for (guint i = n - 1, lower = k + 1; i > 0; i--) {
+            while (k >= lower && cross(h[k - 2], h[k - 1], p[i - 1]) <= 0) k--;
+            h[k++] = p[i - 1];
+        }
+        cairo_new_path(cr);
+        for (guint i = 0; i < k; i++) cairo_line_to(cr, h[i].x, h[i].y);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, 1.0, 0.35, 0.25, 0.35);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 0.85, 0.2, 0.15, 0.9);
+        cairo_set_line_width(cr, 2.0);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_stroke(cr);
+        g_free(h);
+    }
+    g_array_free(a, TRUE);
+}
+
+/* drawn last: blue = estimate, green = your correction */
+static void draw_router(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
+    gdouble lat, lon, x, y;
+    gboolean corrected;
+    if (!mv->selected || !router_position(mv, &lat, &lon, &corrected)) return;
+    mv_ll2px(lat, lon, mv->zoom, &x, &y);
+    x -= ox; y -= oy;
+    cairo_new_path(cr);
+    cairo_arc(cr, x, y, 10, 0, 2.0 * M_PI);
+    if (corrected) cairo_set_source_rgb(cr, 0.1, 0.6, 0.25);
+    else cairo_set_source_rgb(cr, 0.15, 0.3, 0.8);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 12);
+    cairo_move_to(cr, x - 4, y + 4);
+    cairo_show_text(cr, "R");
+}
+
+/* ------------------------------------------------------------------ */
+/* click popover                                                       */
+/* ------------------------------------------------------------------ */
+
+static void on_network_clicked(GtkButton *b, gpointer data) {
+    MapView *mv = data;
+    const gchar *bssid = g_object_get_data(G_OBJECT(b), "bssid");
+    gboolean same = g_strcmp0(mv->selected, bssid) == 0;
+    g_free(mv->selected);
+    mv->selected = same ? NULL : g_strdup(bssid);
+    gtk_widget_hide(mv->popover);
+    gtk_widget_queue_draw(mv->widget);
+}
+
+static void on_forget_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    MapView *mv = data;
+    GKeyFile *k = routers_load();
+    if (mv->selected && g_key_file_remove_group(k, mv->selected, NULL)) routers_save(k);
+    g_key_file_free(k);
+    gtk_widget_hide(mv->popover);
+    gtk_widget_queue_draw(mv->widget);
+}
+
+static void popover_label(GtkWidget *box, const gchar *text) {
+    GtkWidget *l = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(l), 44);
+    gtk_label_set_selectable(GTK_LABEL(l), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
+}
+
+/* notes under the pointer, plus the networks heard at (or near) that spot */
+static void show_popover(MapView *mv, gdouble x, gdouble y) {
+    gint W = gtk_widget_get_allocated_width(mv->widget);
+    gint H = gtk_widget_get_allocated_height(mv->widget);
+    gdouble cx, cy;
+    mv_ll2px(mv->center_lat, mv->center_lon, mv->zoom, &cx, &cy);
+    gdouble mx = cx - W / 2.0 + x, my = cy - H / 2.0 + y;
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 8);
+    gboolean note_hit = FALSE, any = FALSE;
+    for (guint i = 0; i < mv->notes->len; i++) {
+        MapNote *n = g_ptr_array_index(mv->notes, i);
+        gdouble px, py;
+        mv_ll2px(n->latitude, n->longitude, mv->zoom, &px, &py);
+        if (hypot(px - mx, py - my) > 11) continue;
+        popover_label(box, n->text);
+        note_hit = any = TRUE;
+    }
+
+    /* around a note also offer networks within about 15 m */
+    gdouble mpp = 156543.03392 * cos(mv->center_lat * M_PI / 180.0) / (gdouble)(1 << mv->zoom);
+    gdouble radius = note_hit ? MAX(11.0, 15.0 / mpp) : 8.0;
+    GHashTable *best = g_hash_table_new(g_str_hash, g_str_equal);
+    GPtrArray *found = g_ptr_array_new();
+    for (guint i = 0; i < mv->points->len; i++) {
+        MapPoint *p = g_ptr_array_index(mv->points, i);
+        if (!p->bssid) continue;
+        gdouble px, py;
+        mv_ll2px(p->latitude, p->longitude, mv->zoom, &px, &py);
+        if (hypot(px - mx, py - my) > radius) continue;
+        if (g_hash_table_add(best, p->bssid)) g_ptr_array_add(found, p);
+    }
+    if (found->len) {
+        any = TRUE;
+        popover_label(box, "Show / hide coverage area:");
+        GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        for (guint i = 0; i < found->len; i++) {
+            MapPoint *p = g_ptr_array_index(found, i);
+            gchar *text = g_strdup_printf("%s  %s", p->ssid && *p->ssid ? p->ssid : "(hidden)", p->bssid);
+            GtkWidget *b = gtk_button_new_with_label(text);
+            g_free(text);
+            g_object_set_data_full(G_OBJECT(b), "bssid", g_strdup(p->bssid), g_free);
+            g_signal_connect(b, "clicked", G_CALLBACK(on_network_clicked), mv);
+            gtk_box_pack_start(GTK_BOX(list), b, FALSE, FALSE, 0);
+        }
+        GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+        gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll), 300);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 240);
+        gtk_container_add(GTK_CONTAINER(scroll), list);
+        gtk_box_pack_start(GTK_BOX(box), scroll, FALSE, FALSE, 0);
+    }
+    g_ptr_array_free(found, TRUE);
+    g_hash_table_destroy(best);
+
+    if (mv->selected) {
+        popover_label(box, "Right-click the map to set where this router really is.");
+        GtkWidget *forget = gtk_button_new_with_label("Forget my router correction");
+        g_signal_connect(forget, "clicked", G_CALLBACK(on_forget_clicked), mv);
+        gtk_box_pack_start(GTK_BOX(box), forget, FALSE, FALSE, 0);
+    }
+
+    if (mv->popover) gtk_widget_destroy(mv->popover);
+    mv->popover = NULL;
+    if (!any && !mv->selected) { gtk_widget_destroy(box); return; }
+    mv->popover = gtk_popover_new(mv->widget);
+    g_signal_connect(mv->popover, "destroy", G_CALLBACK(gtk_widget_destroyed), &mv->popover);
+    GdkRectangle at = { (gint)x, (gint)y, 1, 1 };
+    gtk_popover_set_pointing_to(GTK_POPOVER(mv->popover), &at);
+    gtk_container_add(GTK_CONTAINER(mv->popover), box);
+    gtk_widget_show_all(mv->popover);
 }
 
 /* ------------------------------------------------------------------ */
@@ -626,6 +912,16 @@ static void on_map_realize(GtkWidget *w, gpointer data) {
 
 static gboolean on_map_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
     MapView *mv = data;
+    if (ev->type != GDK_BUTTON_PRESS) return FALSE;
+    if (ev->button == 3 && mv->selected) {
+        gdouble cx, cy, lat, lon;
+        mv_ll2px(mv->center_lat, mv->center_lon, mv->zoom, &cx, &cy);
+        mv_px2ll(cx - gtk_widget_get_allocated_width(w) / 2.0 + ev->x,
+                 cy - gtk_widget_get_allocated_height(w) / 2.0 + ev->y,
+                 mv->zoom, &lat, &lon);
+        set_correction(mv, lat, lon);
+        return TRUE;
+    }
     if (ev->button != 1) return FALSE;
     /* clicking the attribution opens the ODbL credit page */
     if (ev->x >= mv->attr_x0 && ev->x <= mv->attr_x1 &&
@@ -636,6 +932,8 @@ static gboolean on_map_button_press(GtkWidget *w, GdkEventButton *ev, gpointer d
         return TRUE;
     }
     mv->dragging = TRUE;
+    mv->press_x = ev->x;
+    mv->press_y = ev->y;
     mv->drag_x = ev->x;
     mv->drag_y = ev->y;
     set_drag_cursor(w, TRUE);
@@ -648,6 +946,9 @@ static gboolean on_map_button_release(GtkWidget *w, GdkEventButton *ev, gpointer
     if (mv->dragging) {
         mv->dragging = FALSE;
         set_drag_cursor(w, FALSE);
+        /* a press that did not move is a click, not a pan */
+        if (hypot(ev->x - mv->press_x, ev->y - mv->press_y) < 5)
+            show_popover(mv, ev->x, ev->y);
     }
     return TRUE;
 }
@@ -857,6 +1158,7 @@ void map_view_free(MapView *mv) {
     g_free(mv->attribution);
     g_free(mv->source_label);
     g_free(mv->cache_dir);
+    g_free(mv->selected);
     g_mutex_clear(&mv->lock);
     g_cond_clear(&mv->cond);
     g_free(mv);

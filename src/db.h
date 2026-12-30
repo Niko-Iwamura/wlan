@@ -96,6 +96,13 @@ gboolean wifi_db_gps_stats(const gchar *path, guint64 *points,
 GPtrArray *wifi_db_load_network_gps(const gchar *path, const gchar *bssid,
                                    const gchar *ssid, gchar **error);
 
+/* Every (network, point) pair of the database, read-only, for the map.
+ * has_level is FALSE when the point has no signal reading. */
+typedef void (*WifiDbPointFunc)(const gchar *bssid, const gchar *ssid, gdouble lat, gdouble lon,
+                                gboolean has_level, gdouble level, gpointer data);
+gboolean wifi_db_each_gps_point(const gchar *path, WifiDbPointFunc fn, gpointer data,
+                                gchar **error);
+
 /* Consistent copy of the live database (sqlite3 backup API). */
 gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error);
 

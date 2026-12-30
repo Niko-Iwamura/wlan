@@ -19,6 +19,7 @@ typedef struct {
     gboolean has_level;
     gdouble level;             /* dBm, colours the dot */
     gint64 timestamp_ms;       /* 0 = unknown; draws the trail in time order */
+    gchar *bssid, *ssid;       /* owned; may be NULL */
 } MapPoint;
 
 typedef struct {
