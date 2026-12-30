@@ -103,6 +103,9 @@ typedef void (*WifiDbPointFunc)(const gchar *bssid, const gchar *ssid, gdouble l
 gboolean wifi_db_each_gps_point(const gchar *path, WifiDbPointFunc fn, gpointer data,
                                 gchar **error);
 
+/* BSSIDs that announce 802.11u venue group 10 (vehicular). Caller unrefs. */
+GHashTable *wifi_db_load_vehicles(const gchar *path);
+
 /* Consistent copy of the live database (sqlite3 backup API). */
 gboolean wifi_db_export(const gchar *src_path, const gchar *dest_path, gchar **error);
 

@@ -56,6 +56,15 @@ and it normalizes every scan into a workable evidence table.
   attribution (click the credit for the licence page). Tiles download
   asynchronously, cache on disk for 30 days (revalidated with
   `If-Modified-Since`) and the tile source is configurable — see Extras.
+- **Coverage area + router estimate** — clicking a network on the map draws
+  the convex hull of the places it was heard plus a signal-weighted router
+  position; right-click the map to place the real router yourself (the
+  correction and its error offset are kept in `routers.ini`). Networks that
+  announce 802.11u venue group 10 (vehicular) are excluded from both, and any
+  other network can be hand-marked the same way from the click popover
+  (*Mark as vehicular — no area, no router estimate* / *Restore …*). Hand
+  marks persist in `~/.local/share/wifi-report-atlas/vehicles.ini` — a plain
+  `[vehicular]` key-per-BSSID file you can edit by hand.
 
 ### Network database (SQLite stack)
 

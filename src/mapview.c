@@ -67,6 +67,7 @@ struct MapView {
     GPtrArray *points;         /* MapPoint*, time-sorted for the trail */
     GPtrArray *notes;          /* MapNote* */
     gboolean fitted_once;
+    GHashTable *manual_vehicle; /* bssid set: hand-marked vehicular, lazy-loaded from vehicles.ini */
 
     /* tile state — mutated on the GTK main loop only, so no lock needed */
     GHashTable *tiles;         /* "z/x/y" -> TileEntry* */
@@ -661,6 +662,60 @@ static void routers_save(GKeyFile *k) {
     g_free(path);
 }
 
+/* hand-marked vehicular networks: [vehicular] in vehicles.ini, one key per
+ * BSSID ("true"). Independent of the 802.11u venue table in the database, so
+ * any network can be excluded from the coverage polygon and the router
+ * estimate without touching the import data. */
+static gchar *vehicles_path(void) {
+    return g_build_filename(g_get_user_data_dir(), "wifi-report-atlas", "vehicles.ini", NULL);
+}
+
+/* the set is loaded once and kept in the view; NULL in the table = value */
+static GHashTable *manual_vehicles(MapView *mv) {
+    if (!mv->manual_vehicle) {
+        mv->manual_vehicle = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        GKeyFile *k = g_key_file_new();
+        gchar *path = vehicles_path();
+        g_key_file_load_from_file(k, path, G_KEY_FILE_NONE, NULL);
+        gsize n = 0;
+        gchar **keys = g_key_file_get_keys(k, "vehicular", &n, NULL);
+        for (gsize i = 0; i < n; i++)
+            g_hash_table_add(mv->manual_vehicle, g_strdup(keys[i]));
+        g_strfreev(keys);
+        g_key_file_free(k);
+        g_free(path);
+    }
+    return mv->manual_vehicle;
+}
+
+static void vehicles_persist(MapView *mv) {
+    GKeyFile *k = g_key_file_new();
+    GHashTableIter it;
+    gpointer bssid;
+    g_hash_table_iter_init(&it, mv->manual_vehicle);
+    while (g_hash_table_iter_next(&it, &bssid, NULL))
+        g_key_file_set_boolean(k, "vehicular", (const gchar *)bssid, TRUE);
+    gchar *path = vehicles_path(), *dir = g_path_get_dirname(path);
+    GError *error = NULL;
+    g_mkdir_with_parents(dir, 0700);
+    if (!g_key_file_save_to_file(k, path, &error)) {
+        g_warning("cannot save %s: %s", path, error->message);
+        g_clear_error(&error);
+    }
+    g_free(dir);
+    g_free(path);
+    g_key_file_free(k);
+}
+
+static void vehicle_mark(MapView *mv, const gchar *bssid, gboolean on) {
+    if (!bssid || !*bssid) return;
+    GHashTable *set = manual_vehicles(mv);
+    if (on) g_hash_table_add(set, g_strdup(bssid));
+    else g_hash_table_remove(set, bssid);
+    vehicles_persist(mv);
+    gtk_widget_queue_draw(mv->widget);
+}
+
 /* signal-weighted centroid of the places where the selected network was heard */
 static gboolean raw_estimate(MapView *mv, gdouble *lat, gdouble *lon) {
     gdouble sum = 0, slat = 0, slon = 0;
@@ -715,6 +770,22 @@ static void set_correction(MapView *mv, gdouble lat, gdouble lon) {
     gtk_widget_queue_draw(mv->widget);
 }
 
+/* from the data itself: 802.11u venue group 10 (vehicular) */
+static gboolean is_auto_vehicle(MapView *mv, const gchar *bssid) {
+    for (guint i = 0; i < mv->points->len; i++) {
+        MapPoint *p = g_ptr_array_index(mv->points, i);
+        if (p->vehicle && g_strcmp0(p->bssid, bssid) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+/* excluded from coverage polygon + router estimate: announced as vehicular
+ * or hand-marked by the user in vehicles.ini */
+static gboolean is_vehicle(MapView *mv, const gchar *bssid) {
+    if (bssid && *bssid && g_hash_table_contains(manual_vehicles(mv), bssid)) return TRUE;
+    return is_auto_vehicle(mv, bssid);
+}
+
 typedef struct { gdouble x, y; } Pt;
 
 static gint cmp_pt(const void *a, const void *b, gpointer data) {
@@ -730,7 +801,7 @@ static gdouble cross(Pt o, Pt a, Pt b) {
 
 /* convex hull (monotone chain) of the selected network's observations */
 static void draw_selection(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
-    if (!mv->selected) return;
+    if (!mv->selected || is_vehicle(mv, mv->selected)) return;
     GArray *a = g_array_new(FALSE, FALSE, sizeof(Pt));
     for (guint i = 0; i < mv->points->len; i++) {
         MapPoint *p = g_ptr_array_index(mv->points, i);
@@ -771,7 +842,8 @@ static void draw_selection(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
 static void draw_router(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
     gdouble lat, lon, x, y;
     gboolean corrected;
-    if (!mv->selected || !router_position(mv, &lat, &lon, &corrected)) return;
+    if (!mv->selected || is_vehicle(mv, mv->selected) ||
+        !router_position(mv, &lat, &lon, &corrected)) return;
     mv_ll2px(lat, lon, mv->zoom, &x, &y);
     x -= ox; y -= oy;
     cairo_new_path(cr);
@@ -808,6 +880,14 @@ static void on_forget_clicked(GtkButton *b, gpointer data) {
     g_key_file_free(k);
     gtk_widget_hide(mv->popover);
     gtk_widget_queue_draw(mv->widget);
+}
+
+/* mark / unmark the selected network as vehicular ("on" in the object data) */
+static void on_vehicle_clicked(GtkButton *b, gpointer data) {
+    MapView *mv = data;
+    gboolean on = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "on"));
+    vehicle_mark(mv, mv->selected, on);
+    gtk_widget_hide(mv->popover);
 }
 
 static void popover_label(GtkWidget *box, const gchar *text) {
@@ -854,13 +934,20 @@ static void show_popover(MapView *mv, gdouble x, gdouble y) {
     }
     if (found->len) {
         any = TRUE;
+        GHashTable *manual = manual_vehicles(mv);
         popover_label(box, "Show / hide coverage area:");
         GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         for (guint i = 0; i < found->len; i++) {
             MapPoint *p = g_ptr_array_index(found, i);
-            gchar *text = g_strdup_printf("%s  %s", p->ssid && *p->ssid ? p->ssid : "(hidden)", p->bssid);
+            gboolean mark_v = p->bssid && g_hash_table_contains(manual, p->bssid);
+            gchar *text = g_strdup_printf("%s  %s%s", p->ssid && *p->ssid ? p->ssid : "(hidden)", p->bssid,
+                                          p->vehicle ? "  · vehicle, no area" :
+                                          mark_v ? "  · marked vehicle, no area" : "");
             GtkWidget *b = gtk_button_new_with_label(text);
             g_free(text);
+            /* announced vehicles stay inert; hand-marked ones stay clickable so
+             * they can be selected again and restored */
+            gtk_widget_set_sensitive(b, !p->vehicle || mark_v);
             g_object_set_data_full(G_OBJECT(b), "bssid", g_strdup(p->bssid), g_free);
             g_signal_connect(b, "clicked", G_CALLBACK(on_network_clicked), mv);
             gtk_box_pack_start(GTK_BOX(list), b, FALSE, FALSE, 0);
@@ -876,10 +963,30 @@ static void show_popover(MapView *mv, gdouble x, gdouble y) {
     g_hash_table_destroy(best);
 
     if (mv->selected) {
-        popover_label(box, "Right-click the map to set where this router really is.");
-        GtkWidget *forget = gtk_button_new_with_label("Forget my router correction");
-        g_signal_connect(forget, "clicked", G_CALLBACK(on_forget_clicked), mv);
-        gtk_box_pack_start(GTK_BOX(box), forget, FALSE, FALSE, 0);
+        gboolean auto_v = is_auto_vehicle(mv, mv->selected);
+        gboolean manual_v = g_hash_table_contains(manual_vehicles(mv), mv->selected);
+        if (auto_v) {
+            popover_label(box, "Vehicular by 802.11u venue (group 10): coverage area and "
+                               "router estimate are excluded automatically.");
+        } else if (manual_v) {
+            popover_label(box, "Marked vehicular by hand: no coverage area, no router "
+                               "estimate. Stored in vehicles.ini.");
+            GtkWidget *restore = gtk_button_new_with_label("Restore coverage area + router estimate");
+            g_signal_connect(restore, "clicked", G_CALLBACK(on_vehicle_clicked), mv);
+            g_object_set_data(G_OBJECT(restore), "on", GINT_TO_POINTER(FALSE));
+            gtk_box_pack_start(GTK_BOX(box), restore, FALSE, FALSE, 0);
+        } else {
+            GtkWidget *mark = gtk_button_new_with_label("Mark as vehicular — no area, no router estimate");
+            g_signal_connect(mark, "clicked", G_CALLBACK(on_vehicle_clicked), mv);
+            g_object_set_data(G_OBJECT(mark), "on", GINT_TO_POINTER(TRUE));
+            gtk_box_pack_start(GTK_BOX(box), mark, FALSE, FALSE, 0);
+        }
+        if (!auto_v && !manual_v) {
+            popover_label(box, "Right-click the map to set where this router really is.");
+            GtkWidget *forget = gtk_button_new_with_label("Forget my router correction");
+            g_signal_connect(forget, "clicked", G_CALLBACK(on_forget_clicked), mv);
+            gtk_box_pack_start(GTK_BOX(box), forget, FALSE, FALSE, 0);
+        }
     }
 
     if (mv->popover) gtk_widget_destroy(mv->popover);
@@ -913,7 +1020,7 @@ static void on_map_realize(GtkWidget *w, gpointer data) {
 static gboolean on_map_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
     MapView *mv = data;
     if (ev->type != GDK_BUTTON_PRESS) return FALSE;
-    if (ev->button == 3 && mv->selected) {
+    if (ev->button == 3 && mv->selected && !is_vehicle(mv, mv->selected)) {
         gdouble cx, cy, lat, lon;
         mv_ll2px(mv->center_lat, mv->center_lon, mv->zoom, &cx, &cy);
         mv_px2ll(cx - gtk_widget_get_allocated_width(w) / 2.0 + ev->x,
@@ -1154,6 +1261,7 @@ void map_view_free(MapView *mv) {
     g_hash_table_destroy(mv->inflight);
     g_ptr_array_free(mv->points, TRUE);
     g_ptr_array_free(mv->notes, TRUE);
+    if (mv->manual_vehicle) g_hash_table_destroy(mv->manual_vehicle);
     g_free(mv->url_template);
     g_free(mv->attribution);
     g_free(mv->source_label);

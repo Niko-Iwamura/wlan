@@ -2,6 +2,7 @@
  * Wi-Fi Report Atlas — data model implementation.
  */
 #include "model.h"
+#include <glib/gstdio.h>
 #include "oui_table.h"
 
 #include <archive.h>
@@ -671,6 +672,8 @@ static gchar *record_extra(JsonObject *o) {
         if (g_str_has_prefix(key, "dot11")) {
             if (strcmp(v, "1") == 0)
                 g_string_append_printf(flags, "%s%s", flags->len ? ", " : "", key);
+            else if (*v && strcmp(v, "0") != 0) /* text, e.g. the network type */
+                g_string_append_printf(values, "%s: %s\n", key, v);
         } else if (*v) {
             g_string_append_printf(values, "%s: %s\n", key, v);
         }
@@ -1420,7 +1423,35 @@ static gboolean is_archive_suffix(const gchar *path) {
            has_suffix_ci(path, ".tar.xz");
 }
 
+/* wifi2csv raw log: rebuilt as CSV by tools/wifi2csv.sh, then imported */
+static gboolean import_raw_log(Dataset *ds, const gchar *path, GError **error) {
+    gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+    gchar *base = g_path_get_dirname(exe ? exe : ".");
+    gchar *script = g_build_filename(base, "tools", "wifi2csv.sh", NULL);
+    gchar *tmp = NULL, *text = NULL, *err_out = NULL;
+    gsize len = 0;
+    gint status = 0, fd = g_file_open_tmp("atlas-raw-XXXXXX.csv", &tmp, error);
+    gboolean ok = fd >= 0;
+    if (ok) {
+        g_close(fd, NULL);
+        gchar *argv[] = { "/bin/bash", script, "--from-raw", (gchar *)path, tmp, NULL };
+        ok = g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL,
+                          NULL, &err_out, &status, error) &&
+             g_spawn_check_wait_status(status, error) &&
+             g_file_get_contents(tmp, &text, &len, error);
+        g_unlink(tmp);
+    }
+    if (ok) {
+        gchar *source = g_strconcat(path, ".csv", NULL);
+        ok = dataset_import_text(ds, text, (gssize)len, source, error);
+        g_free(source);
+    }
+    g_free(exe); g_free(base); g_free(script); g_free(tmp); g_free(text); g_free(err_out);
+    return ok;
+}
+
 gboolean dataset_import_file(Dataset *ds, const gchar *path, GError **error) {
+    if (g_str_has_suffix(path, "_raw.txt")) return import_raw_log(ds, path, error);
     gchar *content = NULL;
     gsize length = 0;
     if (!g_file_get_contents(path, &content, &length, error)) return FALSE;

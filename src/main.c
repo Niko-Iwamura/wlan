@@ -969,6 +969,21 @@ static void add_db_map_point(const gchar *bssid, const gchar *ssid, gdouble lat,
     g_ptr_array_add(data, p);
 }
 
+static void mark_vehicles(App *app, GPtrArray *pts) {
+    GHashTable *set = wifi_db_load_vehicles(app->db_path);
+    for (guint i = 0; i < app->ds->records->len; i++) {
+        WifiRecord *r = g_ptr_array_index(app->ds->records, i);
+        gchar *group = extra_lookup(r->extra, "venue_group");
+        if (g_strcmp0(group, "10") == 0) g_hash_table_add(set, g_strdup(r->bssid));
+        g_free(group);
+    }
+    for (guint i = 0; i < pts->len; i++) {
+        MapPoint *p = g_ptr_array_index(pts, i);
+        p->vehicle = p->bssid && g_hash_table_contains(set, p->bssid);
+    }
+    g_hash_table_unref(set);
+}
+
 static void rebuild_map(App *app) {
     GPtrArray *pts = g_ptr_array_new_with_free_func(map_point_free);
     gboolean from_db = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app->map_db));
@@ -1005,6 +1020,7 @@ static void rebuild_map(App *app) {
         located_notes++;
     }
     guint located = pts->len;
+    mark_vehicles(app, pts);
     map_view_set_points(app->map, pts, notes);   /* takes ownership */
 
     gchar *msg = g_strdup_printf("%u located observation%s · %u note%s · %u of %u in scope",
@@ -2206,7 +2222,7 @@ static void bulk_add(GtkListStore *store, const gchar *path) {
 }
 
 static gboolean bulk_supported(const gchar *name) {
-    static const gchar *ext[] = { ".csv", ".json", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz" };
+    static const gchar *ext[] = { "_raw.txt", ".csv", ".json", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz" };
     if (g_ascii_strcasecmp(name, "Metadata.csv") == 0) return FALSE;
     gchar *low = g_ascii_strdown(name, -1);
     gboolean ok = FALSE;
@@ -2358,6 +2374,7 @@ static void on_import_clicked(GtkButton *button, gpointer data) {
     gtk_file_filter_set_name(filter, "Sensor Logger reports (JSON, CSV, ZIP, TAR)");
     gtk_file_filter_add_pattern(filter, "*.json");
     gtk_file_filter_add_pattern(filter, "*.csv");
+    gtk_file_filter_add_pattern(filter, "*_raw.txt");
     gtk_file_filter_add_pattern(filter, "*.zip");
     gtk_file_filter_add_pattern(filter, "*.tar");
     gtk_file_filter_add_pattern(filter, "*.tar.gz");

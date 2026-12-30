@@ -659,6 +659,9 @@ typedef struct {
     sqlite3_stmt *upsert;   /* INSERT ... ON CONFLICT(bssid, ssid) DO UPDATE */
 } DbUpsertStmts;
 
+static const char *DB_VENUE_SQL =
+    "CREATE TABLE IF NOT EXISTS venues (bssid TEXT PRIMARY KEY, venue_group INTEGER, venue_type INTEGER)";
+
 static const char *DB_UPSERT_SQL =
     "INSERT INTO networks (bssid, ssid, oui, vendor, security_tags, channels, frequencies, sources, extra, network_extra,"
     " obs_count, signal_min, signal_max, signal_sum, signal_samples, signal_avg, first_seen, last_seen,"
@@ -991,12 +994,27 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
         sqlite3_close(db);
         return FALSE;
     }
+    /* venue is kept for every record, also ones the ledger already holds */
+    sqlite3_stmt *venue = NULL;
+    sqlite3_exec(db, DB_VENUE_SQL, NULL, NULL, NULL);
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO venues VALUES (?,?,?)", -1, &venue, NULL);
     GHashTable *fresh = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, temp_net_free);
     /* per-(bssid,ssid) extra blob merged from record extras */
     GHashTable *extras = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     for (guint i = 0; i < ds->records->len; i++) {
         WifiRecord *r = g_ptr_array_index(ds->records, i);
         if (!*r->bssid) continue;
+        gchar *group = extra_lookup(r->extra, "venue_group");
+        if (venue && group && *group) {
+            gchar *type = extra_lookup(r->extra, "venue_type");
+            sqlite3_reset(venue);
+            sqlite3_bind_text(venue, 1, r->bssid, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(venue, 2, atoi(group));
+            sqlite3_bind_int(venue, 3, type ? atoi(type) : 0);
+            sqlite3_step(venue);
+            g_free(type);
+        }
+        g_free(group);
         gchar *combo = security_combo_text(r->tags);
         gchar *cs = db_canon(r->ssid);
         sqlite3_reset(led);
@@ -1071,6 +1089,7 @@ gboolean wifi_db_upsert_dataset(const gchar *path, Dataset *ds, gchar **error) {
     sqlite3_finalize(led);
     sqlite3_finalize(gps);
     sqlite3_finalize(relocate);
+    sqlite3_finalize(venue);
 
     GHashTableIter it; gpointer v;
     g_hash_table_iter_init(&it, fresh);
@@ -1448,4 +1467,17 @@ gboolean wifi_db_each_gps_point(const gchar *path, WifiDbPointFunc fn, gpointer 
     sqlite3_finalize(st);
     sqlite3_close(db);
     return ok;
+}
+
+GHashTable *wifi_db_load_vehicles(const gchar *path) {
+    GHashTable *set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT bssid FROM venues WHERE venue_group = 10", -1, &st, NULL) == SQLITE_OK)
+        while (sqlite3_step(st) == SQLITE_ROW)
+            g_hash_table_add(set, g_strdup((const gchar *)sqlite3_column_text(st, 0)));
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return set;
 }
