@@ -4,6 +4,7 @@ model_test
 db_test
 oui_test
 map_test
+geo_test
 build/
 *.o
 *.so

@@ -18,11 +18,12 @@ TEST  = model_test
 DBTEST = db_test
 OUITEST = oui_test
 MAPTEST = map_test
-SRCS  = src/main.c src/model.c src/db.c src/mapview.c
-HDRS  = src/model.h src/db.h src/oui_table.h src/mapview.h
+GEOTEST = geo_test
+SRCS  = src/main.c src/model.c src/db.c src/mapview.c src/geo.c
+HDRS  = src/model.h src/db.h src/oui_table.h src/mapview.h src/geo.h
 TEST_LOG_DIR ?= ../wlan/logs
 
-.PHONY: all test test-db test-oui test-map update-oui clean
+.PHONY: all test test-db test-oui test-map test-geo update-oui clean
 
 all: $(BIN)
 
@@ -49,19 +50,28 @@ $(OUITEST): tests/oui_test.c src/model.c $(HDRS)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/oui_test.c src/model.c \
 	  $(shell pkg-config --libs json-glib-1.0 libarchive) -lm
 
-$(MAPTEST): tests/map_test.c src/mapview.c src/mapview.h
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/map_test.c src/mapview.c \
+$(MAPTEST): tests/map_test.c src/mapview.c src/mapview.h src/geo.c src/geo.h
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/map_test.c src/mapview.c src/geo.c \
 	  $(shell pkg-config --libs $(PKGS)) -lm
 
 # Deterministic projection tests; no external capture logs required.
 test-map: $(MAPTEST)
 	./$(MAPTEST)
 
+$(GEOTEST): tests/geo_test.c src/geo.c src/geo.h
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/geo_test.c src/geo.c \
+	  $(shell pkg-config --libs glib-2.0) -lm
+
+# Deterministic tests: settings file, point clustering, router localization
+# and path-loss learning on a synthetic world with known router positions.
+test-geo: $(GEOTEST)
+	./$(GEOTEST)
+
 test-oui: $(OUITEST)
 	./$(OUITEST)
 
 clean:
-	rm -f $(BIN) $(TEST) $(DBTEST) $(OUITEST) $(MAPTEST)
+	rm -f $(BIN) $(TEST) $(DBTEST) $(OUITEST) $(MAPTEST) $(GEOTEST)
 
 # Refresh the bundled IEEE MA-L / MA-M / MA-S / IAB registrant table.
 update-oui:

@@ -97,9 +97,10 @@ GPtrArray *wifi_db_load_network_gps(const gchar *path, const gchar *bssid,
                                    const gchar *ssid, gchar **error);
 
 /* Every (network, point) pair of the database, read-only, for the map.
- * has_level is FALSE when the point has no signal reading. */
+ * has_level is FALSE when the point has no signal reading; @level is the
+ * strongest and @avg the mean level heard at that point. */
 typedef void (*WifiDbPointFunc)(const gchar *bssid, const gchar *ssid, gdouble lat, gdouble lon,
-                                gboolean has_level, gdouble level, gpointer data);
+                                gboolean has_level, gdouble level, gdouble avg, gpointer data);
 gboolean wifi_db_each_gps_point(const gchar *path, WifiDbPointFunc fn, gpointer data,
                                 gchar **error);
 

@@ -57,14 +57,64 @@ and it normalizes every scan into a workable evidence table.
   asynchronously, cache on disk for 30 days (revalidated with
   `If-Modified-Since`) and the tile source is configurable — see Extras.
 - **Coverage area + router estimate** — clicking a network on the map draws
-  the convex hull of the places it was heard plus a signal-weighted router
-  position; right-click the map to place the real router yourself (the
-  correction and its error offset are kept in `routers.ini`). Networks that
+  the convex hull of the places it was heard plus a router estimate (below);
+  right-click the map to place the real router yourself. The correction is
+  kept in `routers.ini` (data directory) and *teaches the model*. Networks that
   announce 802.11u venue group 10 (vehicular) are excluded from both, and any
   other network can be hand-marked the same way from the click popover
   (*Mark as vehicular — no area, no router estimate* / *Restore …*). Hand
   marks persist in `~/.local/share/wifi-report-atlas/vehicles.ini` — a plain
   `[vehicular]` key-per-BSSID file you can edit by hand.
+- **Aggregation on the map** — points that lie close together are drawn as one
+  cluster marker instead of a pile of dots: coloured by the strongest signal
+  in the cluster, labelled with its point count (`390·1153` = 390 positions of
+  1 153 networks when several networks are mixed in), click it to list those
+  networks. *Aggregate…* on the map toolbar sets it up:
+  - *Radius* (metres, 0 = off): points within the radius of each other form a
+    cluster, *at least N points*: smaller groups are drawn as single dots.
+  - *All networks* / *Selected network only* / *Listed networks* (BSSIDs,
+    comma separated) choose which points take part; the others stay as dots.
+  - *Draw area*: left-click vertices on the map, double-click to finish,
+    right-click to cancel. Every in-scope point inside a drawn polygon forms
+    one cluster wherever it is in the area. *Remove last* / *Remove all* drop
+    areas.
+  - Everything is saved outside the database, in
+    `~/.config/wifi-report-atlas/settings.ini` (`[map]`, keys
+    `aggregate_radius_m`, `aggregate_min_points`, `aggregate_scope`,
+    `aggregate_list`, `polygon_count`, `polygon_n = "lat lon;lat lon;…"`);
+    `$WIFI_ATLAS_SETTINGS` points elsewhere. Clusters live on the map only —
+    the DB keeps every point.
+  - Marker size follows the label, and the clustering radius grows from your
+    setting to whatever keeps neighbouring markers apart on screen (at least
+    26 pixels), so the map stays readable at every zoom: zoomed out you see
+    the whole city as a dozen clusters, zoomed in the radius shrinks back
+    towards your setting. The popover states the radius actually in force
+    ("Radius at this zoom: …"). Clustering 130 000 DB points takes about
+    50 ms per pass (two or three passes per zoom change) and adds under 1 MB
+    of memory (the application peaks at about 260 MB with the whole database
+    on the map).
+- **Router estimate that learns from your corrections** — the router marker is
+  a probabilistic (Markov/grid) localization of the selected network: a
+  belief over the cells around its observations, each observation casting a
+  ring likelihood `RSSI = A − 10·n·log10(distance) + noise` around itself,
+  smoothed by a random walk (signals from one router are correlated along a
+  street), with the best cell blended against the second-best when two
+  streets are equally likely (then the marker is **amber** and the popover
+  says so). The grid is fed by at most 256 observations — the strongest 128
+  plus an evenly spread share of the rest, in a fixed order so the result
+  does not depend on how the database happens to be read (2 600 observations
+  take about 40 ms). `A`, `n` and the noise spread are *learned*: every correction
+  stores binned `(log-distance, RSSI)` statistics of that router's
+  observations in `routers.ini` (`bins`, a few hundred numbers per router)
+  and the model is refitted from all of them — nothing big is ever held in
+  memory, so the learned part costs a few kB. A fit is only accepted with
+  at least 30 samples and a physically plausible slope; until then, or when
+  the corrections contradict each other, the built-in defaults are used and
+  the popover says so (*built-in defaults…*). Correct routers with *All
+  imports (DB)* on so the statistics cover every stored observation; after
+  importing new data press *Retrain the router model from current points* in
+  the network's popover. (The global `dlat`/`dlon` offsets of earlier
+  releases are no longer read; `routers.ini` keeps them harmless.)
 
 ### Network database (SQLite stack)
 
@@ -157,6 +207,8 @@ make
 ./wifi-report-atlas            # or: ./wifi-report-atlas capture1.json capture2.zip
 make test TEST_LOG_DIR=../wlan/logs     # model + db test suite (needs the real logs)
 make test-map                           # map projection tests (deterministic, offline)
+make test-geo                           # clustering, settings and router localization
+                                        # (synthetic data, deterministic, offline)
 ```
 
 Runtime deps are the shared libraries above; `sqlite3` (any 3.x) is only needed
@@ -176,6 +228,14 @@ if you want to poke at exported databases from the shell.
   hard-coded — `tile.openstreetmap.org` blocks many networks (including some
   residential egress IPs) and forbids offline/bulk prefetching.
 - A bundled sample dataset loads on first start so the UI is never empty.
+- For screenshots and scripted runs, the map tab accepts
+  `$WIFI_ATLAS_MAP_DB=1` (open with *All imports (DB)* on),
+  `$WIFI_ATLAS_MAP_VIEW="lat,lon,zoom"`, `$WIFI_ATLAS_MAP_SELECT=<bssid>`
+  and `$WIFI_ATLAS_MAP_AGGREGATE=1` (open the aggregation popover).
+  `$WIFI_ATLAS_DEBUG_CLUSTERS=1` prints one line per clustering
+  (points, clusters, radius in force, passes, milliseconds) and
+  `$WIFI_ATLAS_DEBUG_MODEL=1` the fitted path-loss model; the same numbers
+  appear in the aggregation and network popovers.
 
 ## Fixes in this revision
 
@@ -194,6 +254,13 @@ if you want to poke at exported databases from the shell.
   height-for-width minimum (~120 px per row); wrapping is now applied only
   where it is actually needed, and the window keeps its default height.
 - Annotation attachment no longer depends on archive member order.
+- Map zooming kept every tile it had ever shown in RAM; the in-memory tile
+  cache is now capped (128 tiles ≈ 33 MB), which keeps the whole application
+  under about 260 MB with a 130 000-point database on the map.
+- Cluster markers are sized to their labels and kept apart on screen (see
+  *Aggregation on the map*); the router estimate is computed for the whole
+  database, not the session alone, and its marker is amber when the two most
+  likely positions are about equally probable.
 
 ## Project layout
 
@@ -201,8 +268,10 @@ if you want to poke at exported databases from the shell.
 src/model.c|h   data model: import, normalization, aggregation, comparison, export
 db.c|h      persistent SQLite network database
 src/mapview.c|h OpenStreetMap tab: Web Mercator projection, tile cache, cairo renderer
+src/geo.c|h     no-GTK geography: settings.ini, radius/polygon clustering, Markov
+                router localization and the path-loss model learned from corrections
 src/main.c      GTK3 UI
-tests/          model_test.c, db_test.c, map_test.c
+tests/          model_test.c, db_test.c, map_test.c, geo_test.c
 data/           sample.json + map_sample.json (GPS walk fixture for the map tab)
 screenshots/    rendered by `--snapshot`
 ```

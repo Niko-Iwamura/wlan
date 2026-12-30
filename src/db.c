@@ -1453,14 +1453,15 @@ gboolean wifi_db_each_gps_point(const gchar *path, WifiDbPointFunc fn, gpointer 
     sqlite3 *db = NULL;
     sqlite3_stmt *st = NULL;
     gboolean ok = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, "SELECT bssid, ssid, latitude, longitude, signal_max FROM network_gps",
+        sqlite3_prepare_v2(db, "SELECT bssid, ssid, latitude, longitude, signal_max, signal_avg FROM network_gps",
                            -1, &st, NULL) == SQLITE_OK;
     if (ok) {
         int rc;
         while ((rc = sqlite3_step(st)) == SQLITE_ROW)
             fn((const gchar *)sqlite3_column_text(st, 0), (const gchar *)sqlite3_column_text(st, 1),
                sqlite3_column_double(st, 2), sqlite3_column_double(st, 3),
-               sqlite3_column_type(st, 4) != SQLITE_NULL, sqlite3_column_double(st, 4), data);
+               sqlite3_column_type(st, 4) != SQLITE_NULL, sqlite3_column_double(st, 4),
+               sqlite3_column_type(st, 5) != SQLITE_NULL ? sqlite3_column_double(st, 5) : 0.0, data);
         ok = rc == SQLITE_DONE;
     }
     if (!ok) db_set_error(error, "map points: %s", db ? sqlite3_errmsg(db) : "cannot open");

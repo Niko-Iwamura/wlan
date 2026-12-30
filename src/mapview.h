@@ -14,10 +14,13 @@
 #include <glib.h>
 #include <gtk/gtk.h>
 
+#include "geo.h"
+
 typedef struct {
     gdouble latitude, longitude;
     gboolean has_level;
-    gdouble level;             /* dBm, colours the dot */
+    gdouble level;             /* dBm, colours the dot (the strongest heard at a DB point) */
+    gdouble level_avg;         /* mean level at a DB point (what the router model learns from); 0 = none */
     gint64 timestamp_ms;       /* 0 = unknown; draws the trail in time order */
     gchar *bssid, *ssid;       /* owned; may be NULL */
     gboolean vehicle;          /* moves: no area or router estimate */
@@ -46,6 +49,16 @@ void map_view_refresh(MapView *mv);
 guint map_view_point_count(MapView *mv);
 guint map_view_note_count(MapView *mv);
 void map_view_free(MapView *mv);
+
+/* Map aggregation. Points within a radius (or inside a drawn polygon) are
+ * drawn as one cluster; the scope, radius and polygons live in settings.ini
+ * outside the database. The button opens the controls in a popover; add it to
+ * the toolbar. Clustering is cached: it recomputes when points, the selected
+ * network or the settings change. */
+GtkWidget *map_view_aggregate_button(MapView *mv);
+guint map_view_cluster_count(MapView *mv);
+/* number of points currently shown as single dots (not clustered) */
+guint map_view_unclustered_count(MapView *mv);
 
 void map_point_free(gpointer p);
 void map_note_free(gpointer p);

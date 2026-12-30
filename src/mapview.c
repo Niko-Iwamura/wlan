@@ -25,7 +25,7 @@
 #define MAX_LAT         85.0511287798066
 #define ZMIN            2
 #define ZMAX            18
-#define MEM_CACHE_TILES 192
+#define MEM_CACHE_TILES 128   /* 128 * 256 KiB = 33 MB: keeps the whole app under ~320 MB with a full database on the map */
 #define TILE_TTL_SEC    (30 * 24 * 3600)
 #define TILE_WORKERS    3
 #define MAP_UA          "wifi-report-atlas/1.0 (WLAN capture analyzer; local desktop tool)"
@@ -92,6 +92,29 @@ struct MapView {
     GtkWidget *popover;
     gdouble press_x, press_y;
 
+    /* aggregation: settings.ini (outside the database), clusters cached */
+    GKeyFile *settings;
+    GPtrArray *polygons;         /* GArray* of GeoPt */
+    gdouble agg_radius;          /* metres, 0 = off */
+    guint agg_min_points;
+    GeoScope agg_scope;
+    GHashTable *agg_list;        /* BSSIDs, owned strings */
+    GPtrArray *clusters;         /* GeoCluster*, NULL when recomputation is due */
+    gint *members;               /* per point: cluster index or -1 */
+    guint clustered_points;
+    gdouble agg_draw_radius;     /* radius the last clustering used (metres) */
+    cairo_t *measure;             /* 1x1 surface: label metrics, as the drawn font has them */
+    gboolean drawing;            /* polygon drawing mode */
+    GArray *draft;               /* GeoPt vertices of the polygon being drawn */
+    GtkWidget *agg_popover;
+
+    /* router estimate: path-loss model learned from corrections + a cached
+     * estimate for the selected network */
+    PathLoss model;
+    gchar *est_bssid;
+    RouterEstimate est;
+    gboolean est_valid, est_corrected, model_dirty, model_fitted;
+
     /* attribution hit box (widget coords), refreshed on every draw */
     gdouble attr_x0, attr_y0, attr_x1, attr_y1;
 };
@@ -113,6 +136,15 @@ void map_note_free(gpointer p) {
     if (!n) return;
     g_free(n->text);
     g_free(n);
+}
+
+static void array_unref(gpointer a) { g_array_free((GArray *)a, TRUE); }
+
+/* observations of one network as a contiguous array (what geo.c expects) */
+static GArray *router_observations(MapView *mv, const gchar *bssid);
+
+static void obs_free(GArray *obs) {
+    if (obs) g_array_free(obs, TRUE);
 }
 
 static gchar *tile_key(gint z, gint x, gint y) {
@@ -428,6 +460,7 @@ static void draw_trail_and_dots(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy
     gint vh = gtk_widget_get_allocated_height(mv->widget);
     for (guint i = 0; i < mv->points->len; i++) {
         MapPoint *p = g_ptr_array_index(mv->points, i);
+        if (mv->members && mv->members[i] >= 0) continue;   /* drawn as a cluster */
         gdouble px, py;
         mv_ll2px(p->latitude, p->longitude, mv->zoom, &px, &py);
         gdouble sx = px - ox, sy = py - oy;
@@ -436,6 +469,7 @@ static void draw_trail_and_dots(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy
         if (!g_hash_table_add(cells, GUINT_TO_POINTER(cell + 1))) continue;
         gdouble r, g, b;
         signal_color(p->level, p->has_level, &r, &g, &b);
+        cairo_new_path(cr);
         cairo_arc(cr, sx, sy, 4.6, 0, 2.0 * M_PI);
         cairo_set_source_rgba(cr, r, g, b, 0.92);
         cairo_fill_preserve(cr);
@@ -463,6 +497,7 @@ static void draw_trail_and_dots(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy
         cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
         cairo_set_line_width(cr, 1.6);
         cairo_stroke(cr);
+        cairo_new_path(cr);
         cairo_arc(cr, sx, sy, 1.8, 0, 2.0 * M_PI);
         cairo_set_source_rgb(cr, 1, 1, 1);
         cairo_fill(cr);
@@ -564,6 +599,12 @@ static void draw_hud(MapView *mv, cairo_t *cr, gint w, gint h) {
 
 static void draw_selection(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy);
 static void draw_router(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy);
+static gboolean router_position(MapView *mv, gdouble *lat, gdouble *lon, gboolean *corrected);
+static void agg_recompute(MapView *mv);
+static void draw_polygons(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy);
+static void draw_clusters(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy);
+static gchar *cluster_label(const GeoCluster *c);
+static gdouble cluster_radius(MapView *mv, const GeoCluster *c, cairo_text_extents_t *ext);
 
 static gboolean on_map_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     MapView *mv = data;
@@ -626,7 +667,9 @@ static gboolean on_map_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     }
 
     draw_selection(mv, cr, ox, oy);
+    draw_polygons(mv, cr, ox, oy);
     draw_trail_and_dots(mv, cr, ox, oy);
+    draw_clusters(mv, cr, ox, oy);
     draw_router(mv, cr, ox, oy);
     draw_hud(mv, cr, W, H);
     return FALSE;
@@ -716,60 +759,6 @@ static void vehicle_mark(MapView *mv, const gchar *bssid, gboolean on) {
     gtk_widget_queue_draw(mv->widget);
 }
 
-/* signal-weighted centroid of the places where the selected network was heard */
-static gboolean raw_estimate(MapView *mv, gdouble *lat, gdouble *lon) {
-    gdouble sum = 0, slat = 0, slon = 0;
-    for (guint i = 0; i < mv->points->len; i++) {
-        MapPoint *p = g_ptr_array_index(mv->points, i);
-        if (g_strcmp0(p->bssid, mv->selected) != 0) continue;
-        gdouble w = pow(10.0, (p->has_level ? p->level : -90.0) / 20.0);
-        sum += w;
-        slat += w * p->latitude;
-        slon += w * p->longitude;
-    }
-    if (sum <= 0) return FALSE;
-    *lat = slat / sum;
-    *lon = slon / sum;
-    return TRUE;
-}
-
-/* a corrected network uses its true position; others get the raw estimate
- * shifted by the mean error of all corrections */
-static gboolean router_position(MapView *mv, gdouble *lat, gdouble *lon, gboolean *corrected) {
-    GKeyFile *k = routers_load();
-    *corrected = g_key_file_has_group(k, mv->selected);
-    gboolean ok = TRUE;
-    if (*corrected) {
-        *lat = g_key_file_get_double(k, mv->selected, "lat", NULL);
-        *lon = g_key_file_get_double(k, mv->selected, "lon", NULL);
-    } else if ((ok = raw_estimate(mv, lat, lon))) {
-        gchar **groups = g_key_file_get_groups(k, NULL);
-        gdouble dlat = 0, dlon = 0;
-        guint n = 0;
-        for (; groups[n]; n++) {
-            dlat += g_key_file_get_double(k, groups[n], "dlat", NULL);
-            dlon += g_key_file_get_double(k, groups[n], "dlon", NULL);
-        }
-        if (n) { *lat += dlat / n; *lon += dlon / n; }
-        g_strfreev(groups);
-    }
-    g_key_file_free(k);
-    return ok;
-}
-
-static void set_correction(MapView *mv, gdouble lat, gdouble lon) {
-    gdouble rlat, rlon;
-    if (!raw_estimate(mv, &rlat, &rlon)) return;
-    GKeyFile *k = routers_load();
-    g_key_file_set_double(k, mv->selected, "lat", lat);
-    g_key_file_set_double(k, mv->selected, "lon", lon);
-    g_key_file_set_double(k, mv->selected, "dlat", lat - rlat);
-    g_key_file_set_double(k, mv->selected, "dlon", lon - rlon);
-    routers_save(k);
-    g_key_file_free(k);
-    gtk_widget_queue_draw(mv->widget);
-}
-
 /* from the data itself: 802.11u venue group 10 (vehicular) */
 static gboolean is_auto_vehicle(MapView *mv, const gchar *bssid) {
     for (guint i = 0; i < mv->points->len; i++) {
@@ -848,8 +837,9 @@ static void draw_router(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
     x -= ox; y -= oy;
     cairo_new_path(cr);
     cairo_arc(cr, x, y, 10, 0, 2.0 * M_PI);
-    if (corrected) cairo_set_source_rgb(cr, 0.1, 0.6, 0.25);
-    else cairo_set_source_rgb(cr, 0.15, 0.3, 0.8);
+    if (corrected) cairo_set_source_rgb(cr, 0.1, 0.6, 0.25);                      /* green: your correction */
+    else if (mv->est.confidence < 0.6) cairo_set_source_rgb(cr, 0.95, 0.62, 0.10); /* amber: two sides, a coin flip */
+    else cairo_set_source_rgb(cr, 0.15, 0.3, 0.8);                                /* blue: model estimate */
     cairo_fill(cr);
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
@@ -868,6 +858,7 @@ static void on_network_clicked(GtkButton *b, gpointer data) {
     gboolean same = g_strcmp0(mv->selected, bssid) == 0;
     g_free(mv->selected);
     mv->selected = same ? NULL : g_strdup(bssid);
+    if (mv->agg_scope == GEO_SCOPE_SELECTED || mv->polygons->len) agg_recompute(mv);
     gtk_widget_hide(mv->popover);
     gtk_widget_queue_draw(mv->widget);
 }
@@ -878,6 +869,8 @@ static void on_forget_clicked(GtkButton *b, gpointer data) {
     GKeyFile *k = routers_load();
     if (mv->selected && g_key_file_remove_group(k, mv->selected, NULL)) routers_save(k);
     g_key_file_free(k);
+    mv->model_dirty = TRUE;
+    g_clear_pointer(&mv->est_bssid, g_free);
     gtk_widget_hide(mv->popover);
     gtk_widget_queue_draw(mv->widget);
 }
@@ -899,7 +892,11 @@ static void popover_label(GtkWidget *box, const gchar *text) {
     gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
 }
 
-/* notes under the pointer, plus the networks heard at (or near) that spot */
+/* notes under the pointer, plus the networks heard at (or near) that spot;
+ * a click on a cluster lists that cluster's networks */
+static void estimate_refresh(MapView *mv);
+static void on_retrain_clicked(GtkButton *b, gpointer data);
+
 static void show_popover(MapView *mv, gdouble x, gdouble y) {
     gint W = gtk_widget_get_allocated_width(mv->widget);
     gint H = gtk_widget_get_allocated_height(mv->widget);
@@ -924,13 +921,37 @@ static void show_popover(MapView *mv, gdouble x, gdouble y) {
     gdouble radius = note_hit ? MAX(11.0, 15.0 / mpp) : 8.0;
     GHashTable *best = g_hash_table_new(g_str_hash, g_str_equal);
     GPtrArray *found = g_ptr_array_new();
+    gint hit_cluster = -1;
+    if (mv->clusters) {
+        /* topmost first: the areas' markers, then radius clusters in reverse draw order */
+        for (gint stage = 1; stage >= 0 && hit_cluster < 0; stage--)
+        for (guint i = mv->clusters->len; i-- > 0 && hit_cluster < 0;) {
+            GeoCluster *c = g_ptr_array_index(mv->clusters, i);
+            if ((c->polygon >= 0) != (stage == 1)) continue;
+            gdouble px, py;
+            mv_ll2px(c->anchor_latitude, c->anchor_longitude, mv->zoom, &px, &py);
+            if (hypot(px - mx, py - my) <= cluster_radius(mv, c, NULL) + 4) hit_cluster = (gint)i;
+        }
+    }
     for (guint i = 0; i < mv->points->len; i++) {
         MapPoint *p = g_ptr_array_index(mv->points, i);
         if (!p->bssid) continue;
-        gdouble px, py;
-        mv_ll2px(p->latitude, p->longitude, mv->zoom, &px, &py);
-        if (hypot(px - mx, py - my) > radius) continue;
+        if (hit_cluster >= 0) {
+            if (!mv->members || mv->members[i] != hit_cluster) continue;
+        } else {
+            gdouble px, py;
+            mv_ll2px(p->latitude, p->longitude, mv->zoom, &px, &py);
+            if (hypot(px - mx, py - my) > radius) continue;
+        }
         if (g_hash_table_add(best, p->bssid)) g_ptr_array_add(found, p);
+    }
+    if (hit_cluster >= 0) {
+        GeoCluster *c = g_ptr_array_index(mv->clusters, hit_cluster);
+        gchar *head = g_strdup_printf("Cluster: %u point%s, %u network%s%s:", c->points, c->points == 1 ? "" : "s",
+                                      c->networks, c->networks == 1 ? "" : "s",
+                                      c->polygon >= 0 ? " (inside an area)" : "");
+        popover_label(box, head);
+        g_free(head);
     }
     if (found->len) {
         any = TRUE;
@@ -982,7 +1003,29 @@ static void show_popover(MapView *mv, gdouble x, gdouble y) {
             gtk_box_pack_start(GTK_BOX(box), mark, FALSE, FALSE, 0);
         }
         if (!auto_v && !manual_v) {
-            popover_label(box, "Right-click the map to set where this router really is.");
+            estimate_refresh(mv);
+            if (mv->est_valid) {
+                if (manual_v || mv->est_corrected) {
+                    popover_label(box, "Router position: your correction (green).");
+                } else {
+                    gchar *info = g_strdup_printf("Router estimate (blue) from %u observations: %.0f %% confident, "
+                                                  "observations spread %.0f m%s",
+                                                  mv->est.samples, mv->est.confidence * 100.0, mv->est.spread_m,
+                                                  mv->est.confidence < 0.6 ? "; amber = both sides of the street equally likely" : "");
+                    popover_label(box, info);
+                    g_free(info);
+                }
+            }
+            gchar *model = g_strdup_printf("Path-loss model: %.0f dBm at 1 m, exponent %.2f, spread %.1f dB — %s",
+                                          mv->model.a, mv->model.n, mv->model.sigma,
+                                          mv->model_fitted ? "fitted from your corrections"
+                                                           : "built-in defaults (not enough consistent corrections yet)");
+            popover_label(box, model);
+            g_free(model);
+            popover_label(box, "Right-click the map to set where this router really is: that also teaches the model.");
+            GtkWidget *retrain = gtk_button_new_with_label("Retrain the router model from current points");
+            g_signal_connect(retrain, "clicked", G_CALLBACK(on_retrain_clicked), mv);
+            gtk_box_pack_start(GTK_BOX(box), retrain, FALSE, FALSE, 0);
             GtkWidget *forget = gtk_button_new_with_label("Forget my router correction");
             g_signal_connect(forget, "clicked", G_CALLBACK(on_forget_clicked), mv);
             gtk_box_pack_start(GTK_BOX(box), forget, FALSE, FALSE, 0);
@@ -998,6 +1041,708 @@ static void show_popover(MapView *mv, gdouble x, gdouble y) {
     gtk_popover_set_pointing_to(GTK_POPOVER(mv->popover), &at);
     gtk_container_add(GTK_CONTAINER(mv->popover), box);
     gtk_widget_show_all(mv->popover);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* aggregation: radius + polygon clusters from settings.ini            */
+/* ------------------------------------------------------------------ */
+
+#define AGG_DEFAULT_RADIUS 20.0
+#define AGG_DEFAULT_MIN_POINTS 3
+/* clusters are kept at least this far apart on screen: when zoomed out, the
+ * radius grows from the setting to this many pixels so markers never pile up;
+ * zoomed in, the setting governs. Should markers still overlap (dense areas
+ * at close zoom), the radius widens further, pass by pass, until they don't */
+#define AGG_MIN_PX_SEP 26.0
+#define AGG_SEPARATION_PASSES 4
+
+static void agg_recompute(MapView *mv);
+
+static GArray *polygon_parse(const gchar *text) {
+    GArray *poly = g_array_new(FALSE, FALSE, sizeof(GeoPt));
+    gchar **parts = g_strsplit_set(text, ";|", -1);
+    for (guint i = 0; parts[i]; i++) {
+        GeoPt v;
+        if (sscanf(parts[i], " %lf %lf", &v.latitude, &v.longitude) == 2)
+            g_array_append_val(poly, v);
+    }
+    g_strfreev(parts);
+    if (poly->len < 3) { g_array_free(poly, TRUE); return NULL; }
+    return poly;
+}
+
+static gchar *polygon_text(const GArray *poly) {
+    GString *s = g_string_new("");
+    for (guint i = 0; i < poly->len; i++) {
+        GeoPt v = g_array_index(poly, GeoPt, i);
+        if (i) g_string_append_c(s, ';');
+        g_string_append_printf(s, "%.7f %.7f", v.latitude, v.longitude);
+    }
+    return g_string_free(s, FALSE);
+}
+
+static void polygons_free(MapView *mv) {
+    if (mv->polygons) g_ptr_array_unref(mv->polygons);
+    mv->polygons = g_ptr_array_new_with_free_func(array_unref);
+}
+
+static const gchar *scope_text(GeoScope scope) {
+    return scope == GEO_SCOPE_SELECTED ? "selected" : scope == GEO_SCOPE_LIST ? "list" : "all";
+}
+
+static GeoScope scope_of(const gchar *text) {
+    if (text && g_str_has_prefix(text, "selected")) return GEO_SCOPE_SELECTED;
+    if (text && g_str_has_prefix(text, "list")) return GEO_SCOPE_LIST;
+    return GEO_SCOPE_ALL;
+}
+
+static void agg_list_set(MapView *mv, const gchar *text) {
+    if (mv->agg_list) g_hash_table_unref(mv->agg_list);
+    mv->agg_list = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    gchar **parts = g_strsplit_set(text ? text : "", ",; \t", -1);
+    for (guint i = 0; parts[i]; i++) {
+        gchar *k = g_strdup(parts[i]);
+        g_strstrip(k);
+        if (*k) g_hash_table_add(mv->agg_list, k); else g_free(k);
+    }
+    g_strfreev(parts);
+}
+
+static gchar *agg_list_text(MapView *mv) {
+    GString *s = g_string_new("");
+    GList *keys = g_list_sort(g_hash_table_get_keys(mv->agg_list), (GCompareFunc)g_strcmp0);
+    for (GList *l = keys; l; l = l->next) {
+        if (s->len) g_string_append_c(s, ',');
+        g_string_append(s, l->data);
+    }
+    g_list_free(keys);
+    return g_string_free(s, FALSE);
+}
+
+/* settings.ini, [map]: aggregate_* keys and polygon_<n> = "lat lon;lat lon;…" */
+static void agg_load(MapView *mv) {
+    if (!mv->settings) mv->settings = settings_load();
+    GKeyFile *k = mv->settings;
+    mv->agg_radius = g_key_file_has_key(k, "map", "aggregate_radius_m", NULL)
+        ? CLAMP(g_key_file_get_double(k, "map", "aggregate_radius_m", NULL), 0.0, 5000.0) : AGG_DEFAULT_RADIUS;
+    mv->agg_min_points = g_key_file_has_key(k, "map", "aggregate_min_points", NULL)
+        ? (guint)CLAMP(g_key_file_get_integer(k, "map", "aggregate_min_points", NULL), 1, 10000) : AGG_DEFAULT_MIN_POINTS;
+    mv->agg_scope = scope_of(g_key_file_get_string(k, "map", "aggregate_scope", NULL));
+    agg_list_set(mv, g_key_file_get_string(k, "map", "aggregate_list", NULL));
+    polygons_free(mv);
+    gint count = g_key_file_get_integer(k, "map", "polygon_count", NULL);
+    for (gint i = 0; i < count; i++) {
+        gchar *name = g_strdup_printf("polygon_%d", i);
+        gchar *text = g_key_file_get_string(k, "map", name, NULL);
+        g_free(name);
+        if (!text) continue;
+        GArray *poly = polygon_parse(text);
+        g_free(text);
+        if (poly) g_ptr_array_add(mv->polygons, poly);
+    }
+}
+
+static void agg_store(MapView *mv) {
+    GKeyFile *k = mv->settings;
+    g_key_file_set_double(k, "map", "aggregate_radius_m", mv->agg_radius);
+    g_key_file_set_integer(k, "map", "aggregate_min_points", (gint)mv->agg_min_points);
+    g_key_file_set_string(k, "map", "aggregate_scope", scope_text(mv->agg_scope));
+    gchar *list = agg_list_text(mv);
+    g_key_file_set_string(k, "map", "aggregate_list", list);
+    g_free(list);
+    for (gint i = 0; i < 1000; i++) {
+        gchar *name = g_strdup_printf("polygon_%d", i);
+        gboolean had = g_key_file_remove_key(k, "map", name, NULL);
+        g_free(name);
+        if (!had && i > (gint)mv->polygons->len) break;
+    }
+    for (guint i = 0; i < mv->polygons->len; i++) {
+        gchar *name = g_strdup_printf("polygon_%u", i);
+        gchar *text = polygon_text(g_ptr_array_index(mv->polygons, i));
+        g_key_file_set_string(k, "map", name, text);
+        g_free(text);
+        g_free(name);
+    }
+    g_key_file_set_integer(k, "map", "polygon_count", (gint)mv->polygons->len);
+    gchar *error = NULL;
+    if (!settings_store(k, &error)) {
+        g_warning("cannot save settings: %s", error);
+        g_free(error);
+    }
+}
+
+/* metres per pixel at the current zoom */
+static gdouble metres_per_pixel(MapView *mv) {
+    return 156543.03392 * cos(CLAMP(mv->center_lat, -85.0, 85.0) * M_PI / 180.0) / (gdouble)(1 << mv->zoom);
+}
+
+/* the radius in force: the setting, or AGG_MIN_PX_SEP pixels when that is wider */
+static gdouble agg_effective_radius(MapView *mv) {
+    if (mv->agg_radius <= 0.0) return 0.0;
+    return MAX(mv->agg_radius, AGG_MIN_PX_SEP * metres_per_pixel(mv));
+}
+
+/* the clustering radius in pixels that would keep every marker clear of its
+ * neighbours: cluster anchors are more than a radius apart, so the widest
+ * overlapping pair just needs r_i + r_j + 6. 0 when nothing overlaps.
+ * Polygon clusters are left out: their anchor is the area's own, so widening
+ * the radius would not move them */
+static gdouble agg_overlap_radius_px(MapView *mv, const GPtrArray *clusters) {
+    guint k = clusters->len;
+    if (k < 2) return 0.0;
+    gdouble *px = g_new(gdouble, k), *py = g_new(gdouble, k), *pr = g_new(gdouble, k);
+    gdouble rmax = 0.0;
+    for (guint i = 0; i < k; i++) {
+        GeoCluster *c = g_ptr_array_index(clusters, i);
+        mv_ll2px(c->anchor_latitude, c->anchor_longitude, mv->zoom, &px[i], &py[i]);
+        pr[i] = c->polygon >= 0 ? -1.0 : cluster_radius(mv, c, NULL);
+        if (pr[i] > rmax) rmax = pr[i];
+    }
+    gdouble need = 0.0;
+    if (rmax <= 0.0) { g_free(px); g_free(py); g_free(pr); return 0.0; }
+    gdouble cell = 2.0 * rmax + 8.0;
+    /* buckets of one marker each: a pair within r_i + r_j + 6 sits in a neighbouring bucket */
+    GHashTable *cells = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, array_unref);
+    for (guint i = 0; i < k; i++) {
+        if (pr[i] < 0.0) continue;
+        gint64 key = ((gint64)(gint)floor(px[i] / cell) << 32) | (gint64)(guint32)(gint)floor(py[i] / cell);
+        GArray *a = g_hash_table_lookup(cells, &key);
+        if (!a) {
+            a = g_array_new(FALSE, FALSE, sizeof(guint));
+            g_hash_table_insert(cells, g_memdup(&key, sizeof key), a);
+        }
+        g_array_append_val(a, i);
+    }
+    for (guint i = 0; i < k; i++) {
+        if (pr[i] < 0.0) continue;
+        gdouble cx = floor(px[i] / cell), cy = floor(py[i] / cell);
+        for (gint dx = -1; dx <= 1; dx++) for (gint dy = -1; dy <= 1; dy++) {
+            gint64 key = ((gint64)(gint)(cx + dx) << 32) | (gint64)(guint32)(gint)(cy + dy);
+            GArray *a = g_hash_table_lookup(cells, &key);
+            if (!a) continue;
+            for (guint t = 0; t < a->len; t++) {
+                guint j = g_array_index(a, guint, t);
+                if (j <= i) continue;
+                gdouble sep = pr[i] + pr[j] + 6.0;
+                if (hypot(px[i] - px[j], py[i] - py[j]) < sep) need = MAX(need, sep);
+            }
+        }
+    }
+    g_hash_table_destroy(cells);
+    g_free(px); g_free(py); g_free(pr);
+    return need;
+}
+
+/* cluster the current points; cheap enough to redo on every change
+ * (120k rows over 7k positions take ~15 ms), so it also follows zoom */
+static void agg_recompute(MapView *mv) {
+    if (mv->clusters) { g_ptr_array_unref(mv->clusters); mv->clusters = NULL; }
+    g_free(mv->members);
+    mv->members = NULL;
+    mv->clustered_points = 0;
+    guint n = mv->points->len;
+    if (!n) return;
+    GeoPoint *gp = g_new(GeoPoint, n);
+    for (guint i = 0; i < n; i++) {
+        MapPoint *p = g_ptr_array_index(mv->points, i);
+        gp[i].latitude = p->latitude;
+        gp[i].longitude = p->longitude;
+        gp[i].key = p->bssid;
+        gp[i].has_level = p->has_level;
+        gp[i].level = p->level;
+    }
+    GeoClusterParams params = { agg_effective_radius(mv), mv->agg_min_points, mv->agg_scope, mv->selected, mv->agg_list, mv->polygons };
+    gdouble mpp = metres_per_pixel(mv);
+    gint64 t0 = g_get_monotonic_time();
+    guint passes = 0;
+    for (gint pass = 0; ; pass++) {
+        passes++;
+        gint *members = NULL;
+        mv->agg_draw_radius = params.radius_m;
+        mv->clusters = geo_cluster(gp, n, &params, &members);
+        mv->members = members;
+        if (params.radius_m <= 0.0 || pass >= AGG_SEPARATION_PASSES - 1) break;
+        gdouble need_px = agg_overlap_radius_px(mv, mv->clusters);
+        if (need_px <= 0.0) break;
+        /* markers overlap: widen and cluster again (merging makes markers grow,
+         * so the next pass may need a little more) */
+        params.radius_m = MAX(need_px * mpp, params.radius_m * 1.1);
+        g_ptr_array_unref(mv->clusters);
+        mv->clusters = NULL;
+        g_free(mv->members);
+        mv->members = NULL;
+    }
+    mv->clustered_points = 0;
+    for (guint i = 0; i < n; i++) if (mv->members[i] >= 0) mv->clustered_points++;
+    g_free(gp);
+    if (g_getenv("WIFI_ATLAS_DEBUG_CLUSTERS"))
+        g_print("clustering: %u points -> %u clusters (%u drawn alone), radius %.0f m at zoom %u, %u pass%s, %.0f ms\n",
+                n, mv->clusters->len, n - mv->clustered_points, mv->agg_draw_radius, mv->zoom,
+                passes, passes == 1 ? "" : "es", (g_get_monotonic_time() - t0) / 1000.0);
+}
+
+guint map_view_cluster_count(MapView *mv) { return mv->clusters ? mv->clusters->len : 0; }
+
+guint map_view_unclustered_count(MapView *mv) {
+    return mv->points->len - mv->clustered_points;
+}
+
+static void draw_polygons(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
+    for (guint q = 0; q <= mv->polygons->len; q++) {
+        GArray *poly = q < mv->polygons->len ? g_ptr_array_index(mv->polygons, q) : mv->draft;
+        if (!poly || poly->len < 2) continue;
+        gboolean draft = q == mv->polygons->len;
+        cairo_new_path(cr);
+        for (guint i = 0; i < poly->len; i++) {
+            GeoPt v = g_array_index(poly, GeoPt, i);
+            gdouble x, y;
+            mv_ll2px(v.latitude, v.longitude, mv->zoom, &x, &y);
+            if (i) cairo_line_to(cr, x - ox, y - oy); else cairo_move_to(cr, x - ox, y - oy);
+        }
+        if (!draft && poly->len >= 3) cairo_close_path(cr);
+        if (draft) {
+            double dashes[] = { 6.0, 4.0 };
+            cairo_set_dash(cr, dashes, 2, 0);
+        }
+        cairo_set_source_rgba(cr, 0.58, 0.15, 0.72, draft ? 0.9 : 0.8);
+        cairo_set_line_width(cr, draft ? 1.6 : 2.0);
+        cairo_stroke_preserve(cr);
+        cairo_set_dash(cr, NULL, 0, 0);
+        if (!draft && poly->len >= 3) {
+            cairo_set_source_rgba(cr, 0.70, 0.35, 0.85, 0.10);
+            cairo_fill(cr);
+        }
+        for (guint i = 0; i < poly->len; i++) {
+            GeoPt v = g_array_index(poly, GeoPt, i);
+            gdouble x, y;
+            mv_ll2px(v.latitude, v.longitude, mv->zoom, &x, &y);
+            cairo_new_path(cr);
+            cairo_arc(cr, x - ox, y - oy, 3, 0, 2.0 * M_PI);
+            cairo_set_source_rgb(cr, 0.58, 0.15, 0.72);
+            cairo_fill(cr);
+        }
+    }
+}
+
+/* "points", or "points·networks" when the cluster mixes several networks */
+static gchar *cluster_label(const GeoCluster *c) {
+    return c->networks > 1 && c->networks != c->points
+        ? g_strdup_printf("%u·%u", c->points, c->networks) : g_strdup_printf("%u", c->points);
+}
+
+/* the label's metrics in the map font (created on demand, never freed
+ * before the view: one 1x1 surface) */
+static cairo_t *measure_context(MapView *mv) {
+    if (!mv->measure) {
+        cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
+        mv->measure = cairo_create(s);
+        cairo_surface_destroy(s);
+    }
+    cairo_select_font_face(mv->measure, "sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(mv->measure, 10.5);
+    return mv->measure;
+}
+
+/* marker radius: grows with the point count and never narrower than its
+ * label, whatever the font; @ext (optional) gets the label's metrics */
+static gdouble cluster_radius(MapView *mv, const GeoCluster *c, cairo_text_extents_t *ext) {
+    gchar *label = cluster_label(c);
+    cairo_text_extents_t e;
+    cairo_text_extents(measure_context(mv), label, &e);
+    g_free(label);
+    if (ext) *ext = e;
+    return MAX(8.0 + 2.5 * MIN(log2((gdouble)MAX(c->points, 1u)), 4.0), e.width / 2.0 + 5.0);
+}
+
+/* one marker per cluster: sized by its point count, coloured by the
+ * strongest signal, labelled with the count */
+static void draw_clusters(MapView *mv, cairo_t *cr, gdouble ox, gdouble oy) {
+    if (!mv->clusters) return;
+    gint vw = gtk_widget_get_allocated_width(mv->widget);
+    gint vh = gtk_widget_get_allocated_height(mv->widget);
+    /* radius clusters first, then the areas' own markers on top of them */
+    for (gint stage = 0; stage < 2; stage++)
+    for (guint i = 0; i < mv->clusters->len; i++) {
+        GeoCluster *c = g_ptr_array_index(mv->clusters, i);
+        if ((c->polygon >= 0) != (stage == 1)) continue;
+        gdouble x, y;
+        mv_ll2px(c->anchor_latitude, c->anchor_longitude, mv->zoom, &x, &y);
+        gdouble sx = x - ox, sy = y - oy;
+        if (sx < -40 || sy < -40 || sx > vw + 40 || sy > vh + 40) continue;
+        gchar *label = cluster_label(c);
+        cairo_text_extents_t ext;
+        /* the marker grows with the count, and never narrower than its label */
+        gdouble r = cluster_radius(mv, c, &ext);
+        cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 10.5);
+        gdouble cr_, cg, cb;
+        signal_color(c->level, c->has_level, &cr_, &cg, &cb);
+        /* a new path: the previous label left its anchor point, and an arc
+         * would draw a line to it */
+        cairo_new_path(cr);
+        cairo_arc(cr, sx, sy, r, 0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, cr_, cg, cb, 0.92);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
+        cairo_set_line_width(cr, 1.4);
+        cairo_stroke(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_move_to(cr, sx - ext.width / 2.0 - ext.x_bearing, sy + 3.8);
+        cairo_show_text(cr, label);
+        g_free(label);
+    }
+}
+
+/* the aggregate popover: radius, minimum size, scope, polygons */
+static void agg_popover_destroy(gpointer data, GObject *obj) {
+    (void)data;
+    MapView *mv = g_object_get_data(obj, "mv");
+    if (mv) mv->agg_popover = NULL;
+}
+
+static void agg_apply(MapView *mv, gboolean store) {
+    if (store) agg_store(mv);
+    agg_recompute(mv);
+    gtk_widget_queue_draw(mv->widget);
+}
+
+static void on_agg_radius_changed(GtkSpinButton *sb, gpointer data) {
+    MapView *mv = data;
+    mv->agg_radius = gtk_spin_button_get_value(sb);
+    agg_apply(mv, TRUE);
+}
+
+static void on_agg_min_changed(GtkSpinButton *sb, gpointer data) {
+    MapView *mv = data;
+    mv->agg_min_points = (guint)gtk_spin_button_get_value_as_int(sb);
+    agg_apply(mv, TRUE);
+}
+
+static void on_agg_scope_changed(GtkComboBoxText *cb, gpointer data) {
+    MapView *mv = data;
+    mv->agg_scope = (GeoScope)gtk_combo_box_get_active(GTK_COMBO_BOX(cb));
+    agg_apply(mv, TRUE);
+}
+
+static void on_agg_list_activated(GtkEntry *e, gpointer data) {
+    MapView *mv = data;
+    agg_list_set(mv, gtk_entry_get_text(e));
+    agg_apply(mv, TRUE);
+}
+
+static void on_agg_draw_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    MapView *mv = data;
+    mv->drawing = TRUE;
+    if (mv->draft) g_array_free(mv->draft, TRUE);
+    mv->draft = g_array_new(FALSE, FALSE, sizeof(GeoPt));
+    if (mv->popover) gtk_widget_hide(mv->popover);
+    gtk_widget_queue_draw(mv->widget);
+}
+
+static void on_agg_cancel_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    MapView *mv = data;
+    mv->drawing = FALSE;
+    if (mv->draft) g_array_free(mv->draft, TRUE);
+    mv->draft = NULL;
+    gtk_widget_queue_draw(mv->widget);
+}
+
+static void on_agg_remove_last_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    MapView *mv = data;
+    if (mv->polygons->len) {
+        g_ptr_array_remove_index(mv->polygons, mv->polygons->len - 1);
+        agg_apply(mv, TRUE);
+    }
+}
+
+static void on_agg_remove_all_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    MapView *mv = data;
+    if (mv->polygons->len) {
+        polygons_free(mv);
+        agg_apply(mv, TRUE);
+    }
+}
+
+static gboolean on_aggregate_clicked(GtkButton *b, gpointer data) {
+    MapView *mv = data;
+    if (mv->agg_popover) { gtk_widget_destroy(mv->agg_popover); mv->agg_popover = NULL; }
+    if (!mv->settings) agg_load(mv);
+
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 8);
+
+    popover_label(box, "Points this close to each other are drawn as one cluster:");
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("Radius (m, 0 = off)"), FALSE, FALSE, 0);
+    GtkWidget *radius = gtk_spin_button_new_with_range(0, 500, 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(radius), mv->agg_radius);
+    g_signal_connect(radius, "value-changed", G_CALLBACK(on_agg_radius_changed), mv);
+    gtk_box_pack_start(GTK_BOX(row), radius, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("at least"), FALSE, FALSE, 0);
+    GtkWidget *minp = gtk_spin_button_new_with_range(1, 100, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(minp), mv->agg_min_points);
+    g_signal_connect(minp, "value-changed", G_CALLBACK(on_agg_min_changed), mv);
+    gtk_box_pack_start(GTK_BOX(row), minp, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("points"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+
+    GtkWidget *scope = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(scope), "All networks");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(scope), "Selected network only");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(scope), "Listed networks");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(scope), (gint)mv->agg_scope);
+    g_signal_connect(scope, "changed", G_CALLBACK(on_agg_scope_changed), mv);
+    gtk_box_pack_start(GTK_BOX(box), scope, FALSE, FALSE, 0);
+
+    GtkWidget *list = gtk_entry_new();
+    gchar *list_text = agg_list_text(mv);
+    gtk_entry_set_text(GTK_ENTRY(list), list_text);
+    g_free(list_text);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(list), "BSSIDs to aggregate, comma separated (scope: listed networks)");
+    gtk_widget_set_hexpand(list, TRUE);
+    g_signal_connect(list, "activate", G_CALLBACK(on_agg_list_activated), mv);
+    gtk_box_pack_start(GTK_BOX(box), list, FALSE, FALSE, 0);
+
+    popover_label(box, "Areas: every in-scope point inside a drawn polygon forms one cluster.");
+    GtkWidget *areas = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    GtkWidget *draw = gtk_button_new_with_label("Draw area");
+    gtk_widget_set_tooltip_text(draw, "Left-click vertices on the map, double-click to finish, right-click to cancel");
+    g_signal_connect(draw, "clicked", G_CALLBACK(on_agg_draw_clicked), mv);
+    gtk_box_pack_start(GTK_BOX(areas), draw, FALSE, FALSE, 0);
+    GtkWidget *cancel = gtk_button_new_with_label("Cancel drawing");
+    g_signal_connect(cancel, "clicked", G_CALLBACK(on_agg_cancel_clicked), mv);
+    gtk_box_pack_start(GTK_BOX(areas), cancel, FALSE, FALSE, 0);
+    GtkWidget *last = gtk_button_new_with_label("Remove last");
+    g_signal_connect(last, "clicked", G_CALLBACK(on_agg_remove_last_clicked), mv);
+    gtk_box_pack_start(GTK_BOX(areas), last, FALSE, FALSE, 0);
+    GtkWidget *all = gtk_button_new_with_label("Remove all");
+    g_signal_connect(all, "clicked", G_CALLBACK(on_agg_remove_all_clicked), mv);
+    gtk_box_pack_start(GTK_BOX(areas), all, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), areas, FALSE, FALSE, 0);
+
+    if (!mv->clusters) agg_recompute(mv);
+    guint nclusters = mv->clusters ? mv->clusters->len : 0;
+    gchar *summary = g_strdup_printf("%u area%s · %u cluster%s · %u single point%s",
+                                    mv->polygons->len, mv->polygons->len == 1 ? "" : "s",
+                                    nclusters, nclusters == 1 ? "" : "s",
+                                    map_view_unclustered_count(mv), map_view_unclustered_count(mv) == 1 ? "" : "s");
+    popover_label(box, summary);
+    g_free(summary);
+    if (mv->agg_radius > 0.0 && mv->agg_draw_radius > mv->agg_radius + 0.5) {
+        gchar *wide = g_strdup_printf("Radius at this zoom: %.0f m, so that markers stay apart",
+                                      mv->agg_draw_radius);
+        popover_label(box, wide);
+        g_free(wide);
+    }
+    gchar *path = settings_path();
+    gchar *where = g_strdup_printf("Saved in %s (not in the database)", path);
+    popover_label(box, where);
+    g_free(where);
+    g_free(path);
+
+    mv->agg_popover = gtk_popover_new(GTK_WIDGET(b));
+    g_object_set_data(G_OBJECT(mv->agg_popover), "mv", mv);
+    g_signal_connect(mv->agg_popover, "destroy", G_CALLBACK(agg_popover_destroy), NULL);
+    gtk_container_add(GTK_CONTAINER(mv->agg_popover), box);
+    gtk_widget_show_all(mv->agg_popover);
+    return FALSE;
+}
+
+static gboolean open_aggregate_once(gpointer data) {
+    GtkWidget *b = *(GtkWidget **)data;
+    MapView *mv = g_object_get_data(G_OBJECT(b), "map-view");
+    on_aggregate_clicked(GTK_BUTTON(b), mv);
+    return G_SOURCE_REMOVE;
+}
+
+GtkWidget *map_view_aggregate_button(MapView *mv) {
+    g_return_val_if_fail(mv != NULL, NULL);
+    GtkWidget *b = gtk_button_new_with_label("Aggregate…");
+    gchar *path = settings_path();
+    gchar *tip = g_strdup_printf("Merge nearby points into one cluster on the map; radius, scope and areas are saved in %s",
+                                path);
+    gtk_widget_set_tooltip_text(b, tip);
+    g_free(tip);
+    g_free(path);
+    g_object_set_data(G_OBJECT(b), "map-view", mv);
+    g_signal_connect(b, "clicked", G_CALLBACK(on_aggregate_clicked), mv);
+    /* $WIFI_ATLAS_MAP_AGGREGATE=1 opens the controls at start (snapshots) */
+    if (g_getenv("WIFI_ATLAS_MAP_AGGREGATE")) {
+        GtkWidget **holder = g_new(GtkWidget *, 1);
+        *holder = b;
+        g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE, 900, open_aggregate_once, holder, g_free);
+    }
+    return b;
+}
+
+/* a double-click or Escape ends polygon drawing; returns TRUE when the event
+ * was consumed by the drawing mode */
+static gboolean drawing_press(MapView *mv, GdkEventButton *ev) {
+    if (!mv->drawing) return FALSE;
+    if (ev->button == 3) {
+        on_agg_cancel_clicked(NULL, mv);
+        return TRUE;
+    }
+    if (ev->button != 1) return FALSE;
+    if (ev->type == GDK_2BUTTON_PRESS || ev->type == GDK_DOUBLE_BUTTON_PRESS) {
+        if (mv->draft && mv->draft->len >= 3) {
+            g_ptr_array_add(mv->polygons, mv->draft);
+            mv->draft = NULL;
+            agg_apply(mv, TRUE);
+        } else {
+            on_agg_cancel_clicked(NULL, mv);
+        }
+        mv->drawing = FALSE;
+        return TRUE;
+    }
+    if (ev->type != GDK_BUTTON_PRESS) return FALSE;
+    gdouble cx, cy, lat, lon;
+    mv_ll2px(mv->center_lat, mv->center_lon, mv->zoom, &cx, &cy);
+    mv_px2ll(cx - gtk_widget_get_allocated_width(mv->widget) / 2.0 + ev->x,
+             cy - gtk_widget_get_allocated_height(mv->widget) / 2.0 + ev->y, mv->zoom, &lat, &lon);
+    GeoPt v = { lat, lon };
+    if (!mv->draft) mv->draft = g_array_new(FALSE, FALSE, sizeof(GeoPt));
+    g_array_append_val(mv->draft, v);
+    gtk_widget_queue_draw(mv->widget);
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* router estimate: Markov/grid localization, learned from corrections   */
+/* ------------------------------------------------------------------ */
+
+/* routers.ini: one group per corrected BSSID with the true position and the
+ * binned (log-distance, RSSI) statistics of its observations, which the
+ * path-loss model is fitted from. */
+
+/* contiguous array of GeoPoint: the selected network's observations */
+static GArray *router_observations(MapView *mv, const gchar *bssid) {
+    GArray *obs = g_array_new(FALSE, FALSE, sizeof(GeoPoint));
+    for (guint i = 0; i < mv->points->len; i++) {
+        MapPoint *p = g_ptr_array_index(mv->points, i);
+        if (g_strcmp0(p->bssid, bssid) == 0) {
+            GeoPoint o = { p->latitude, p->longitude, NULL, p->has_level,
+                           p->level_avg != 0.0 ? p->level_avg : p->level };
+            g_array_append_val(obs, o);
+        }
+    }
+    return obs;
+}
+
+/* the path-loss model = all corrected routers' statistics; refitted once */
+static void model_load(MapView *mv) {
+    GKeyFile *k = routers_load();
+    pathloss_defaults(&mv->model);
+    gchar **groups = g_key_file_get_groups(k, NULL);
+    for (guint i = 0; groups[i]; i++) {
+        gchar *bins = g_key_file_get_string(k, groups[i], "bins", NULL);
+        if (!bins) continue;
+        PathLoss part;
+        pathloss_defaults(&part);
+        pathloss_bins_parse(&part, bins);
+        pathloss_add(&mv->model, &part);
+        g_free(bins);
+    }
+    g_strfreev(groups);
+    g_key_file_free(k);
+    gboolean fitted = pathloss_fit(&mv->model);
+    if (g_getenv("WIFI_ATLAS_DEBUG_MODEL")) {
+        gdouble samples = 0;
+        for (gint i = 0; i < XBINS; i++) samples += mv->model.bins[i].count;
+        g_printerr("router model: %.1f dBm at 1 m, exponent %.2f, spread %.1f dB, %s (%.0f samples)\n",
+                   mv->model.a, mv->model.n, mv->model.sigma, fitted ? "fitted from corrections" : "defaults", samples);
+    }
+    mv->model_fitted = fitted;
+    mv->model_dirty = FALSE;
+    g_clear_pointer(&mv->est_bssid, g_free);
+    mv->est_valid = FALSE;
+}
+
+static void estimate_refresh(MapView *mv) {
+    if (mv->model_dirty) model_load(mv);
+    if (mv->est_bssid && g_strcmp0(mv->est_bssid, mv->selected) == 0) return;
+    g_clear_pointer(&mv->est_bssid, g_free);
+    mv->est_valid = FALSE;
+    if (!mv->selected) return;
+    mv->est_bssid = g_strdup(mv->selected);
+    GKeyFile *k = routers_load();
+    if (g_key_file_has_group(k, mv->selected)) {
+        mv->est_corrected = TRUE;
+        mv->est.latitude = g_key_file_get_double(k, mv->selected, "lat", NULL);
+        mv->est.longitude = g_key_file_get_double(k, mv->selected, "lon", NULL);
+        mv->est.confidence = 1.0;
+        mv->est_valid = TRUE;
+    } else {
+        mv->est_corrected = FALSE;
+        GArray *obs = router_observations(mv, mv->selected);
+        mv->est_valid = obs->len >= 1 && geo_router_estimate((const GeoPoint *)obs->data, obs->len, &mv->model, &mv->est);
+        if (g_getenv("WIFI_ATLAS_DEBUG_MODEL"))
+            g_printerr("router %s: %u observations -> %s %.6f,%.6f confidence %.2f, spread %.0f m\n",
+                       mv->selected, obs->len, mv->est_valid ? "estimate" : "none",
+                       mv->est.latitude, mv->est.longitude, mv->est.confidence, mv->est.spread_m);
+        obs_free(obs);
+    }
+    g_key_file_free(k);
+}
+
+static gboolean router_position(MapView *mv, gdouble *lat, gdouble *lon, gboolean *corrected) {
+    estimate_refresh(mv);
+    if (!mv->est_valid) return FALSE;
+    *lat = mv->est.latitude;
+    *lon = mv->est.longitude;
+    *corrected = mv->est_corrected;
+    return TRUE;
+}
+
+/* the observation statistics of every corrected router that has points in
+ * scope; used when a correction is made and on demand (retrain) */
+static void correction_statistics(GKeyFile *k, MapView *mv, const gchar *bssid) {
+    GArray *obs = router_observations(mv, bssid);
+    if (obs->len) {
+        PathLoss part;
+        pathloss_defaults(&part);
+        pathloss_add_observations(&part, (const GeoPoint *)obs->data, obs->len,
+                                  g_key_file_get_double(k, bssid, "lat", NULL), g_key_file_get_double(k, bssid, "lon", NULL));
+        gchar *bins = pathloss_bins_serialize(&part);
+        g_key_file_set_string(k, bssid, "bins", bins);
+        g_free(bins);
+        g_key_file_set_integer(k, bssid, "samples", (gint)obs->len);
+    }
+    obs_free(obs);
+}
+
+static void set_correction(MapView *mv, gdouble lat, gdouble lon) {
+    if (!mv->selected) return;
+    GArray *obs = router_observations(mv, mv->selected);
+    if (!obs->len) { obs_free(obs); return; }
+    obs_free(obs);
+    GKeyFile *k = routers_load();
+    g_key_file_set_double(k, mv->selected, "lat", lat);
+    g_key_file_set_double(k, mv->selected, "lon", lon);
+    correction_statistics(k, mv, mv->selected);
+    routers_save(k);
+    g_key_file_free(k);
+    mv->model_dirty = TRUE;
+    gtk_widget_queue_draw(mv->widget);
+}
+
+static void on_retrain_clicked(GtkButton *b, gpointer data) {
+    (void)b;
+    MapView *mv = data;
+    GKeyFile *k = routers_load();
+    gchar **groups = g_key_file_get_groups(k, NULL);
+    for (guint i = 0; groups[i]; i++)
+        if (g_key_file_has_key(k, groups[i], "lat", NULL)) correction_statistics(k, mv, groups[i]);
+    g_strfreev(groups);
+    routers_save(k);
+    g_key_file_free(k);
+    mv->model_dirty = TRUE;
+    gtk_widget_queue_draw(mv->widget);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1019,6 +1764,7 @@ static void on_map_realize(GtkWidget *w, gpointer data) {
 
 static gboolean on_map_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
     MapView *mv = data;
+    if (drawing_press(mv, ev)) return TRUE;
     if (ev->type != GDK_BUTTON_PRESS) return FALSE;
     if (ev->button == 3 && mv->selected && !is_vehicle(mv, mv->selected)) {
         gdouble cx, cy, lat, lon;
@@ -1049,6 +1795,7 @@ static gboolean on_map_button_press(GtkWidget *w, GdkEventButton *ev, gpointer d
 
 static gboolean on_map_button_release(GtkWidget *w, GdkEventButton *ev, gpointer data) {
     MapView *mv = data;
+    if (mv->drawing) return FALSE;
     if (ev->button != 1) return FALSE;
     if (mv->dragging) {
         mv->dragging = FALSE;
@@ -1062,6 +1809,7 @@ static gboolean on_map_button_release(GtkWidget *w, GdkEventButton *ev, gpointer
 
 static gboolean on_map_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
     MapView *mv = data;
+    if (mv->drawing) return FALSE;
     if (!mv->dragging) return FALSE;
     gdouble dx = ev->x - mv->drag_x;
     gdouble dy = ev->y - mv->drag_y;
@@ -1099,6 +1847,7 @@ static gboolean on_map_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer data) {
 
     gint W = gtk_widget_get_allocated_width(w);
     gint H = gtk_widget_get_allocated_height(w);
+    if (mv->agg_radius > 0.0) agg_recompute(mv);   /* the pixel separation rule follows zoom */
     /* keep the geographic point under the pointer fixed on screen */
     gdouble cx, cy;
     mv_ll2px(mv->center_lat, mv->center_lon, mv->zoom, &cx, &cy);
@@ -1137,6 +1886,9 @@ GtkWidget *map_view_new(MapView **out) {
     mv->notes = g_ptr_array_new_with_free_func(map_note_free);
     mv->zoom = 3;
     mv->attr_x0 = mv->attr_y0 = mv->attr_x1 = mv->attr_y1 = -1;
+    agg_load(mv);
+    pathloss_defaults(&mv->model);
+    mv->model_dirty = TRUE;
 
     const gchar *url = g_getenv("WIFI_ATLAS_TILE_URL");
     mv->url_template = (url && *url) ? g_strdup(url) : g_strdup(DEFAULT_TILE_URL);
@@ -1186,13 +1938,35 @@ void map_view_set_points(MapView *mv, GPtrArray *points, GPtrArray *notes) {
     mv->points = points ? points : g_ptr_array_new_with_free_func(map_point_free);
     mv->notes = notes ? notes : g_ptr_array_new_with_free_func(map_note_free);
     g_ptr_array_sort(mv->points, cmp_point_time);
+    agg_recompute(mv);
+    g_clear_pointer(&mv->est_bssid, g_free);
+    mv->est_valid = FALSE;
 
     if (!mv->fitted_once && (mv->points->len || mv->notes->len)) {
         gint W = gtk_widget_get_allocated_width(mv->widget);
         gint H = gtk_widget_get_allocated_height(mv->widget);
         if (W >= 50 && H >= 50) {       /* retry on the next rebuild otherwise */
             map_view_fit(mv);
+            /* $WIFI_ATLAS_MAP_VIEW="lat,lon,zoom": a fixed view (snapshots, tests) */
+            const gchar *view = g_getenv("WIFI_ATLAS_MAP_VIEW");
+            gdouble lat, lon;
+            gint zoom;
+            if (view && sscanf(view, " %lf , %lf , %d", &lat, &lon, &zoom) == 3) {
+                mv->center_lat = CLAMP(lat, -MAX_LAT, MAX_LAT);
+                mv->center_lon = lon;
+                mv->zoom = CLAMP(zoom, ZMIN, ZMAX);
+            }
+            agg_recompute(mv);
             mv->fitted_once = TRUE;
+        }
+    }
+    /* $WIFI_ATLAS_MAP_SELECT=<bssid>: start with a network selected */
+    if (!mv->selected && mv->points->len) {
+        const gchar *pick = g_getenv("WIFI_ATLAS_MAP_SELECT");
+        if (pick && *pick) {
+            for (guint i = 0; i < mv->points->len && !mv->selected; i++)
+                if (g_strcmp0(((MapPoint *)g_ptr_array_index(mv->points, i))->bssid, pick) == 0) mv->selected = g_strdup(pick);
+            if (mv->selected && mv->agg_scope == GEO_SCOPE_SELECTED) agg_recompute(mv);
         }
     }
     gtk_widget_queue_draw(mv->widget);
@@ -1226,11 +2000,13 @@ void map_view_fit(MapView *mv) {
     mv_ll2px(max_lat, min_lon, z, &ax, &ay);
     mv_ll2px(min_lat, max_lon, z, &bx, &by);
     mv_px2ll((ax + bx) / 2.0, (ay + by) / 2.0, z, &mv->center_lat, &mv->center_lon);
+    if (mv->agg_radius > 0.0) agg_recompute(mv);
     gtk_widget_queue_draw(mv->widget);
 }
 
 void map_view_zoom(MapView *mv, gint delta) {
     mv->zoom = CLAMP(mv->zoom + delta, ZMIN, ZMAX);
+    if (mv->agg_radius > 0.0) agg_recompute(mv);
     gtk_widget_queue_draw(mv->widget);
 }
 
@@ -1262,6 +2038,14 @@ void map_view_free(MapView *mv) {
     g_ptr_array_free(mv->points, TRUE);
     g_ptr_array_free(mv->notes, TRUE);
     if (mv->manual_vehicle) g_hash_table_destroy(mv->manual_vehicle);
+    if (mv->settings) g_key_file_free(mv->settings);
+    if (mv->polygons) g_ptr_array_unref(mv->polygons);
+    if (mv->clusters) g_ptr_array_unref(mv->clusters);
+    g_free(mv->members);
+    if (mv->measure) cairo_destroy(mv->measure);
+    if (mv->draft) g_array_free(mv->draft, TRUE);
+    if (mv->agg_list) g_hash_table_unref(mv->agg_list);
+    g_free(mv->est_bssid);
     g_free(mv->url_template);
     g_free(mv->attribution);
     g_free(mv->source_label);

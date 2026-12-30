@@ -958,12 +958,13 @@ static void rebuild_db_overview(App *app);
  * The map keeps copies, so this runs on every rebuild without touching
  * record lifetimes; the first non-empty payload auto-fits the viewport. */
 static void add_db_map_point(const gchar *bssid, const gchar *ssid, gdouble lat, gdouble lon,
-                             gboolean has_level, gdouble level, gpointer data) {
+                             gboolean has_level, gdouble level, gdouble avg, gpointer data) {
     MapPoint *p = g_new0(MapPoint, 1); /* timestamp 0: no walking trail */
     p->latitude = lat;
     p->longitude = lon;
     p->has_level = has_level;
     p->level = level;
+    p->level_avg = avg;
     p->bssid = g_strdup(bssid);
     p->ssid = g_strdup(ssid);
     g_ptr_array_add(data, p);
@@ -1002,6 +1003,7 @@ static void rebuild_map(App *app) {
         p->longitude = r->longitude;
         p->has_level = r->has_level;
         p->level = r->level;
+        p->level_avg = r->has_level ? r->level : 0.0;
         p->timestamp_ms = r->timestamp_ms;
         p->bssid = g_strdup(r->bssid);
         p->ssid = g_strdup(r->ssid);
@@ -1021,7 +1023,8 @@ static void rebuild_map(App *app) {
     }
     guint located = pts->len;
     mark_vehicles(app, pts);
-    map_view_set_points(app->map, pts, notes);   /* takes ownership */
+    map_view_set_points(app->map, pts, notes);   /* takes ownership (and clusters) */
+    guint clusters = map_view_cluster_count(app->map);
 
     gchar *msg = g_strdup_printf("%u located observation%s · %u note%s · %u of %u in scope",
                                  located, located == 1 ? "" : "s",
@@ -1031,6 +1034,13 @@ static void rebuild_map(App *app) {
         g_free(msg);
         msg = g_strdup_printf("%u DB points (all imports, filters not applied) · %u session note%s",
                               located, located_notes, located_notes == 1 ? "" : "s");
+    }
+    if (clusters) {
+        gchar *with_clusters = g_strdup_printf("%s · %u aggregated into %u cluster%s", msg,
+                                               located - map_view_unclustered_count(app->map), clusters,
+                                               clusters == 1 ? "" : "s");
+        g_free(msg);
+        msg = with_clusters;
     }
     gtk_label_set_text(GTK_LABEL(app->map_status), msg);
     g_free(msg);
@@ -3128,6 +3138,7 @@ static GtkWidget *build_map_page(App *app) {
     g_signal_connect(app->map_db, "toggled", G_CALLBACK(on_map_db_toggled), app);
     gtk_box_pack_start(GTK_BOX(bar), app->map_db, FALSE, FALSE, 0);
 
+
     app->map_status = label_new("", "muted small", 1);
     gtk_widget_set_hexpand(app->map_status, TRUE);
     gtk_box_pack_end(GTK_BOX(bar), app->map_status, TRUE, TRUE, 0);
@@ -3138,6 +3149,17 @@ static GtkWidget *build_map_page(App *app) {
     gtk_widget_set_hexpand(app->map_area, TRUE);
     gtk_widget_set_vexpand(app->map_area, TRUE);
     gtk_box_pack_start(GTK_BOX(box), app->map_area, TRUE, TRUE, 0);
+
+    /* aggregation: radius / scope / drawn areas, kept in settings.ini. The
+     * view must exist first, so the button goes into the toolbar afterwards. */
+    {
+        GtkWidget *aggregate = map_view_aggregate_button(app->map);
+        gtk_box_pack_start(GTK_BOX(bar), aggregate, FALSE, FALSE, 0);
+        gtk_box_reorder_child(GTK_BOX(bar), aggregate, 4);   /* after "All imports (DB)" */
+    }
+    /* $WIFI_ATLAS_MAP_DB=1 starts with every import on the map (snapshots, tests) */
+    if (app->db_path && g_getenv("WIFI_ATLAS_MAP_DB"))
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->map_db), TRUE);
     return box;
 }
 
